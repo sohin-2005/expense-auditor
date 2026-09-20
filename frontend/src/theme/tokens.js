@@ -1,31 +1,36 @@
 // Design tokens and the one derived button style, lifted out of App.jsx so
 // every page imports the same palette instead of re-declaring colours.
 
-const BRAND_NAME = "Audixa"
-const BRAND_LOGO = "/audixa-logo.png?v=20260407"
+const BRAND_NAME = "audixa"
+const BRAND_LOGO = "/audixa-logo.svg?v=20260919-v3"
+const BRAND_MARK = "/audixa-mark.svg?v=20260919-v3"
 
 // Light theme. Foreground colors are picked to clear WCAG AA (4.5:1) against the
 // white background — the brand lime reads at only ~2.5:1 on white, so THEME.accent is
 // a deepened version of it for text and borders, while the bright lime is kept for
 // filled buttons and tints where it sits behind black text or acts as a wash.
+// Theme tokens featuring Creole Brown (#1F0E06) and Yellow Green Shade (#C6E385)
 export const THEME = {
   bg: "#ffffff",
   surface: "#ffffff",
-  surfaceAlt: "#f6f7f9",
-  border: "#e5e7eb",
-  borderHover: "#d1d5db",
-  accent: "#4d7a00",
-  accentHover: "#3d6100",
-  accentDim: "rgba(118,185,0,0.14)",
+  surfaceAlt: "#faf8f5",
+  border: "#e7e0da",
+  borderHover: "#d3c8bf",
+  creole: "#1F0E06",
+  creoleDim: "rgba(31, 14, 6, 0.08)",
+  accent: "#496b12", // Accessible deep tone of Yellow Green Shade for light surfaces
+  accentBright: "#C6E385", // True Yellow Green Shade
+  accentHover: "#39550c",
+  accentDim: "rgba(198, 227, 133, 0.22)",
   blue: "#1d4ed8",
   blueDim: "rgba(29,78,216,0.08)",
   amber: "#b45309",
   amberDim: "rgba(245,158,11,0.14)",
-  textPrimary: "#111827",
-  textSecond: "#4b5563",
-  textMuted: "#6b7280",
-  green: "#4d7a00",
-  greenDim: "rgba(118,185,0,0.12)",
+  textPrimary: "#1F0E06", // Creole Brown
+  textSecond: "#574136", // Warm Creole tone
+  textMuted: "#78655b",
+  green: "#496b12",
+  greenDim: "rgba(198, 227, 133, 0.20)",
   red: "#dc2626",
   redDim: "rgba(220,38,38,0.08)",
 }
@@ -33,17 +38,17 @@ export const THEME = {
 export const primaryBtnStyle = (disabled = false) => ({
   background: disabled
     ? "linear-gradient(135deg, #e5e7eb 0%, #d1d5db 100%)"
-    : "linear-gradient(135deg, #76b900 0%, #5a8c00 100%)",
-  // Black on the lime fill still reads well; the disabled fill is now light, so its
-  // label has to go grey or the button stops looking disabled.
-  color: disabled ? "#9ca3af" : "#000",
+    : "linear-gradient(135deg, #C6E385 0%, #aed366 100%)",
+  color: disabled ? "#9ca3af" : "#1F0E06",
+  fontWeight: 700,
   border: "none",
   borderRadius: 8,
   cursor: disabled ? "not-allowed" : "pointer",
+  boxShadow: disabled ? "none" : "0 2px 8px rgba(31, 14, 6, 0.12)",
   transition: "all 0.22s ease",
 })
 
-export { BRAND_NAME, BRAND_LOGO }
+export { BRAND_NAME, BRAND_LOGO, BRAND_MARK }
 
 // ── design scale ────────────────────────────────────────────────────────
 // The palette above is unchanged; what was missing was everything around it.
@@ -80,7 +85,7 @@ export const ROLE_STYLE = {
   employee: { label: "Employee",  color: THEME.textSecond, bg: THEME.surfaceAlt },
   manager:  { label: "Manager",   color: THEME.blue,       bg: THEME.blueDim },
   finance:  { label: "Finance",   color: THEME.accent,     bg: THEME.accentDim },
-  admin:    { label: "Admin",     color: THEME.amber,      bg: THEME.amberDim },
+  admin:    { label: "Admin",     color: THEME.creole,     bg: THEME.creoleDim },
 }
 
 export const roleStyle = (role) =>

@@ -32,8 +32,8 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 #   gemini-3.7-flash and gemini-flash-latest hang indefinitely (4/4 timeouts).
 #   gemini-2.5-flash is retired ("no longer available to new users").
 #   gemini-3.5-flash: text ~1.7s, vision ~10s, consistent.
-_DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.5-flash"
-_DEFAULT_GEMINI_VISION_MODEL = "gemini-3.5-flash"
+_DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.6-flash"
+_DEFAULT_GEMINI_VISION_MODEL = "gemini-3.6-flash"
 _DEFAULT_GROQ_TEXT_MODEL = "qwen/qwen3.8-27b"
 
 # Embeddings are Gemini-only, for the same reason vision is: the Groq account
@@ -284,9 +284,12 @@ async def complete_json(
         except Exception as e:
             last_err = e
             if attempt < retries:
-                # asyncio.sleep, not time.sleep: the old blocking sleep held
-                # the event loop through the whole backoff.
-                await asyncio.sleep(0.45 * (attempt + 1))
+                backoff = 1.0 * (2 ** attempt)
+                logger.warning(
+                    f"{spec.name}/{spec.model} failed on attempt {attempt + 1}: {e}. "
+                    f"Retrying in {backoff:.1f}s..."
+                )
+                await asyncio.sleep(backoff)
                 continue
             break
 

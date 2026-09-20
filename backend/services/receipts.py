@@ -1,12 +1,129 @@
-import logging
-import uuid
+import hashlib
 import io
-import PyPDF2
+import logging
 from pathlib import Path
-from config import LEGACY_UPLOAD_PREFIX, RECEIPT_BUCKET, RECEIPT_URL_TTL_SECONDS, UPLOAD_DIR
-from db import supabase
+from typing import Optional, Tuple
+import uuid
+
+from PIL import Image
+import PyPDF2
+
+from config import LEGACY_UPLOAD_PREFIX, UPLOAD_DIR
+from db import db
 
 logger = logging.getLogger(__name__)
+
+
+# ───────────────── RECEIPT FINGERPRINTING & HASHING ─────────────────
+
+
+def compute_file_sha256(content: bytes) -> str:
+    """Compute SHA-256 checksum of raw file bytes for instant exact duplicate detection."""
+    return hashlib.sha256(content).hexdigest()
+
+
+def compute_image_dhash(content: bytes) -> Optional[str]:
+    """Compute 64-bit difference hash (dHash) for perceptual image match across crops/rotations.
+    
+    Resizes image to 9x8 grayscale, compares adjacent horizontal pixel intensities,
+    and returns 16-character hexadecimal string representing the 64-bit visual hash.
+    """
+    try:
+        img = Image.open(io.BytesIO(content)).convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+        diff = []
+        for row in range(8):
+            for col in range(8):
+                diff.append(img.getpixel((col, row)) > img.getpixel((col + 1, row)))
+        
+        # Convert 64 boolean bits to hexadecimal
+        val = 0
+        for bit in diff:
+            val = (val << 1) | int(bit)
+        return f"{val:016x}"
+    except Exception:
+        # PDFs or unparseable image formats return None
+        return None
+
+
+def hamming_distance(hash1: str, hash2: str) -> int:
+    """Calculate the Hamming distance between two 64-bit hexadecimal hashes."""
+    try:
+        n1 = int(hash1, 16)
+        n2 = int(hash2, 16)
+        xor = n1 ^ n2
+        return bin(xor).count("1")
+    except Exception:
+        return 64
+
+
+def check_receipt_duplicates(
+    sha256: str,
+    phash: Optional[str] = None,
+    company_id: str = "default",
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Check if receipt has already been submitted within the company.
+    
+    Returns:
+        (is_duplicate, duplicate_type, existing_expense_id)
+        duplicate_type is either 'exact_file_sha' or 'perceptual_hash_match'
+    """
+    try:
+        # 1. Exact byte-level match via SHA-256 (0 cost before OCR)
+        res_sha = (
+            db().table("receipt_files")
+            .select("expense_id")
+            .eq("company_id", company_id)
+            .eq("sha256", sha256)
+            .limit(1)
+            .execute()
+        )
+        if res_sha.data:
+            existing_id = res_sha.data[0].get("expense_id")
+            return True, "exact_file_sha", existing_id
+
+        # 2. Perceptual image match via dHash (catches re-photographed/cropped receipts)
+        if phash:
+            res_phash = (
+                db().table("receipt_files")
+                .select("expense_id, phash")
+                .eq("company_id", company_id)
+                .not_.is_("phash", "null")
+                .limit(100)
+                .execute()
+            )
+            for row in (res_phash.data or []):
+                saved_phash = row.get("phash")
+                if saved_phash and hamming_distance(phash, saved_phash) <= 6:
+                    return True, "perceptual_hash_match", row.get("expense_id")
+
+    except Exception as e:
+        logger.warning(f"Duplicate check failed: {e}", exc_info=True)
+
+    return False, None, None
+
+
+def register_receipt_file(
+    expense_id: str,
+    storage_path: str,
+    sha256: str,
+    phash: Optional[str],
+    mime: str,
+    size_bytes: int,
+    company_id: str = "default",
+) -> None:
+    """Record receipt fingerprint evidence in `receipt_files`."""
+    try:
+        db().table("receipt_files").insert({
+            "expense_id": expense_id,
+            "company_id": company_id,
+            "storage_path": storage_path,
+            "sha256": sha256,
+            "phash": phash,
+            "mime": mime,
+            "size_bytes": size_bytes,
+        }).execute()
+    except Exception as e:
+        logger.error(f"Failed to register receipt file: {e}", exc_info=True)
 
 
 # ───────────────── UTIL ─────────────────
@@ -20,8 +137,6 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_pages: int = 40, max_chars: int 
             try:
                 chunks.append(page.extract_text() or "")
             except Exception:
-                # One unreadable page should not lose the rest of the
-                # document; callers check whether anything came back.
                 logger.debug("PDF page extraction failed", exc_info=True)
                 chunks.append("")
         return "\n".join(chunks)[:max_chars]
@@ -34,34 +149,9 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_pages: int = 40, max_chars: int 
 
 
 def store_receipt(content: bytes, filename: str, mime: str) -> str:
-    """Persist an uploaded receipt; return the reference to store on the row.
-
-    Two shapes come back, and readers tell them apart by prefix:
-      * an object path in the Supabase bucket, e.g. "3f2b….jpg"
-      * a legacy local path, e.g. "/uploads/3f2b….jpg"
-
-    Storage is the intended path. Disk is a fallback for a deployment with no
-    bucket configured, so a missing bucket degrades to today's behaviour
-    instead of failing every upload -- but it logs, because anything written
-    there is lost on the next deploy.
-    """
-    ext = Path(filename or "receipt").suffix or (".pdf" if "pdf" in mime else ".jpg")
+    """Persist an uploaded receipt to local storage volume."""
+    ext = Path(filename or "receipt").suffix or (".pdf" if "pdf" in (mime or "") else ".jpg")
     name = f"{uuid.uuid4()}{ext}"
-
-    if supabase is not None:
-        try:
-            supabase.storage.from_(RECEIPT_BUCKET).upload(
-                path=name,
-                file=content,
-                file_options={"content-type": mime or "application/octet-stream"},
-            )
-            return name
-        except Exception:
-            logger.exception(
-                "receipt upload to bucket %r failed; falling back to ephemeral "
-                "local disk. This file will be lost on the next deploy.",
-                RECEIPT_BUCKET,
-            )
 
     path = UPLOAD_DIR / name
     path.write_bytes(content)
@@ -69,33 +159,12 @@ def store_receipt(content: bytes, filename: str, mime: str) -> str:
 
 
 def resolve_receipt_url(stored: str) -> str | None:
-    """Turn a stored reference into a URL the browser can open.
-
-    Signed URLs are minted on read and expire, so nothing long-lived is
-    persisted on the expense row -- a stored signed URL would go stale and
-    break exactly the historical records this is meant to protect.
-    """
+    """Turn a stored reference into a URL the browser can open."""
     ref = str(stored or "").strip()
     if not ref:
         return None
     if ref.startswith("http://") or ref.startswith("https://"):
         return ref
     if ref.startswith(LEGACY_UPLOAD_PREFIX):
-        # Pre-storage upload, still on disk if this container has not been
-        # replaced yet. Served by the StaticFiles mount.
         return ref
-    if supabase is None:
-        return None
-
-    try:
-        res = supabase.storage.from_(RECEIPT_BUCKET).create_signed_url(
-            ref, RECEIPT_URL_TTL_SECONDS
-        )
-    except Exception:
-        logger.exception("could not sign receipt %r", ref)
-        return None
-
-    if isinstance(res, dict):
-        # Key casing has moved around across supabase-py releases.
-        return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url")
-    return None
+    return f"{LEGACY_UPLOAD_PREFIX}{ref}"

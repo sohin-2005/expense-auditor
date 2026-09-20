@@ -75,7 +75,7 @@ def test_finance_may_rewrite_the_policy():
     ("employee", {"approve_claims": False, "manage_users": False, "edit_policy": False}),
     ("manager", {"approve_claims": True, "manage_users": False, "edit_policy": False}),
     ("finance", {"approve_claims": True, "manage_users": False, "edit_policy": True}),
-    ("admin", {"approve_claims": False, "manage_users": True, "edit_policy": False}),
+    ("admin", {"approve_claims": False, "manage_users": True, "edit_policy": True}),
 ])
 def test_capabilities_match_the_gates(role, expected):
     """GET /me drives the navigation, so its answer must agree with what the

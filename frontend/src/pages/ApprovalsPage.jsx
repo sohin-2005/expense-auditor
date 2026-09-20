@@ -2,7 +2,7 @@ import { useState, useEffect } from "react"
 import axios from "axios"
 import {
   CheckCircle2, XCircle, AlertTriangle, RefreshCw, ShieldCheck,
-  ChevronRight, Sparkles,
+  ChevronRight, Sparkles, CornerDownLeft, HelpCircle, UserCheck, ShieldAlert
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
@@ -12,11 +12,6 @@ import {
   EmptyState, StatusBadge, Notice, Input,
 } from "../components/ui"
 
-// The approver's working surface. A claim reaches here only because a person
-// submitted it; the AI's opinion travels with it as a hint, never as the
-// decision. Until recently a clean claim was auto-approved on submission and
-// this queue was permanently empty — the whole point of the page is that a
-// human closes the loop.
 export default function ApprovalsPage({ isMobile = false }) {
   const [claims, setClaims] = useState([])
   const [loading, setLoading] = useState(true)
@@ -25,12 +20,21 @@ export default function ApprovalsPage({ isMobile = false }) {
   const [selected, setSelected] = useState(null)
   const [comment, setComment] = useState("")
   const [acting, setActing] = useState("")
+  const [laneFilter, setLaneFilter] = useState("all") // "all" | "manager" | "finance" | "sampled"
 
-  const load = async () => {
-    setLoading(true); setError("")
+  // Info Request dialog
+  const [infoQuestion, setInfoQuestion] = useState("")
+  const [askingInfo, setAskingInfo] = useState(false)
+
+  const load = async (lane = laneFilter) => {
+    setLoading(true)
+    setError("")
     try {
       const headers = { Authorization: `Bearer ${await getToken()}` }
-      const r = await axios.get(`${API}/approvals`, { headers, timeout: API_TIMEOUT_MS })
+      const url = lane && lane !== "all"
+        ? `${API}/approvals?lane=${lane}`
+        : `${API}/approvals`
+      const r = await axios.get(url, { headers, timeout: API_TIMEOUT_MS })
       setClaims(r.data.approvals || [])
     } catch (e) {
       setError(e.response?.data?.detail || "Could not load the approval queue.")
@@ -38,16 +42,19 @@ export default function ApprovalsPage({ isMobile = false }) {
     setLoading(false)
   }
 
-  useEffect(() => { load() }, [])
+  useEffect(() => { load(laneFilter) }, [laneFilter])
 
   const decide = async (claim, decision) => {
-    setActing(claim.id); setError(""); setFlash("")
+    setActing(claim.id)
+    setError("")
+    setFlash("")
     try {
-      await axios.post(`${API}/claims/${claim.id}/override`,
-        { status: decision, comment },
+      await axios.post(`${API}/claims/${claim.id}/transition`,
+        { to_state: decision, comment },
         { headers: { Authorization: `Bearer ${await getToken()}` }, timeout: API_TIMEOUT_MS })
-      setFlash(`${getClaimDisplayName(claim)} ${decision.toLowerCase()}.`)
-      setSelected(null); setComment("")
+      setFlash(`${getClaimDisplayName(claim)} moved to ${decision}.`)
+      setSelected(null)
+      setComment("")
       await load()
     } catch (e) {
       setError(e.response?.data?.detail || "Could not record that decision.")
@@ -55,20 +62,42 @@ export default function ApprovalsPage({ isMobile = false }) {
     setActing("")
   }
 
+  const handleRequestInfo = async (claim) => {
+    if (!infoQuestion.trim()) {
+      setError("Please specify the question or missing document.")
+      return
+    }
+    setActing(claim.id)
+    setError("")
+    setFlash("")
+    try {
+      await axios.post(`${API}/claims/${claim.id}/info-request`,
+        { question: infoQuestion.trim() },
+        { headers: { Authorization: `Bearer ${await getToken()}` }, timeout: API_TIMEOUT_MS })
+      setFlash(`Clarification requested. Claim placed in Needs Info.`)
+      setSelected(null)
+      setAskingInfo(false)
+      setInfoQuestion("")
+      await load()
+    } catch (e) {
+      setError(e.response?.data?.detail || "Could not request information.")
+    }
+    setActing("")
+  }
+
   const value = claims.reduce((s, c) => s + Number(c.total_amount || 0), 0)
-  // The audit's own read of each claim, where the backend supplied it.
-  const auditFlagged = claims.filter(
-    c => ["Flagged", "Rejected"].includes(normalizeStatus(c.derived_status))).length
-  const auditClean = claims.length - auditFlagged
+  const managerClaims = claims.filter(c => c.status === "PendingManager" || c.current_lane === "manager").length
+  const financeClaims = claims.filter(c => c.status === "PendingFinance" || c.current_lane === "finance").length
+  const sampledClaims = claims.filter(c => c.is_sampled).length
 
   return (
     <div style={{ padding: isMobile ? `${S.lg}px ${S.md}px` : `${S.xl}px ${S.xl}px`,
                   maxWidth: 1120, margin: "0 auto" }}>
       <PageHeader
-        title="Approvals"
-        subtitle="Claims waiting on your decision. The policy audit's verdict is shown as guidance — approving or rejecting is yours."
+        title="Approvals & Routing Queue"
+        subtitle="Matrix-routed claims requiring human judgment. AI prepares an approver brief; only humans can reject or release exceptions."
         actions={
-          <Button onClick={load} disabled={loading}>
+          <Button onClick={() => load(laneFilter)} disabled={loading}>
             <RefreshCw size={14} strokeWidth={1.9} /> Refresh
           </Button>
         }
@@ -78,67 +107,110 @@ export default function ApprovalsPage({ isMobile = false }) {
       {flash && <Notice tone="good">{flash}</Notice>}
 
       <StatRow>
-        <Stat label="Awaiting your decision" value={loading ? "—" : claims.length}
-              hint="Submitted claims"
+        <Stat label="Actionable Claims" value={loading ? "—" : claims.length}
+              hint="Waiting on human touch"
               tone={claims.length ? THEME.blue : undefined} />
-        <Stat label="Value in queue" value={loading ? "—" : money(value)}
-              hint="Not yet released" />
-        <Stat label="Audit found issues" value={loading ? "—" : auditFlagged}
-              hint="Worth reading first"
-              tone={auditFlagged ? THEME.amber : undefined} />
-        <Stat label="Audit found nothing" value={loading ? "—" : auditClean}
-              hint="Still needs a human"
-              tone={THEME.green} />
+        <Stat label="Total Value" value={loading ? "—" : money(value)}
+              hint="Pending approval" />
+        <Stat label="Manager Lane" value={loading ? "—" : managerClaims}
+              hint="Standard matrix"
+              tone={managerClaims ? THEME.amber : undefined} />
+        <Stat label="Finance Exceptions" value={loading ? "—" : financeClaims}
+              hint="High-risk / policy exceptions"
+              tone={financeClaims ? THEME.red : undefined} />
       </StatRow>
 
-      <Card title="Queue" pad={false}>
+      {/* Multi-lane filter tabs */}
+      <div style={{ display: "flex", gap: 8, marginBottom: S.lg, flexWrap: "wrap" }}>
+        {[
+          { id: "all", label: `All Actionable (${claims.length})` },
+          { id: "manager", label: `Manager Lane` },
+          { id: "finance", label: `Finance Exceptions` },
+          { id: "sampled", label: `Post-Hoc Sample (10%)` },
+        ].map(tab => (
+          <button
+            key={tab.id}
+            onClick={() => setLaneFilter(tab.id)}
+            style={{
+              padding: "7px 14px",
+              borderRadius: R.sm,
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: "pointer",
+              background: laneFilter === tab.id ? THEME.creole : THEME.surface,
+              color: laneFilter === tab.id ? THEME.accent : THEME.textSecond,
+              border: `1px solid ${laneFilter === tab.id ? THEME.creole : THEME.border}`,
+              transition: "all 0.15s ease"
+            }}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <Card title="Approvals Queue" pad={false}>
         {loading ? <EmptyState title="Loading the queue…" />
           : !claims.length ? (
             <EmptyState
               icon={<ShieldCheck size={26} strokeWidth={1.4} color={THEME.green} />}
-              title="Nothing waiting"
-              hint="Claims appear here the moment an employee submits one."
+              title="Nothing Waiting In This Lane"
+              hint="Compliant claims within auto-approve bounds pass touchless. Exceptions route here automatically."
             />
           ) : (
             <TableWrap>
-              <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 720 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
                 <thead>
                   <tr>
-                    <Th>Claim</Th><Th>Employee</Th><Th>Audit verdict</Th>
-                    <Th align="right">Total</Th><Th>Submitted</Th><Th />
+                    <Th>Claim</Th>
+                    <Th>Employee</Th>
+                    <Th>Lane & Risk</Th>
+                    <Th align="right">Total</Th>
+                    <Th>Submitted</Th>
+                    <Th align="right">Action</Th>
                   </tr>
                 </thead>
                 <tbody>
                   {claims.map(c => {
                     const open = selected?.id === c.id
-                    const derived = normalizeStatus(c.derived_status)
-                    const concerning = ["Flagged", "Rejected"].includes(derived)
+                    const risk = Number(c.risk_score || 0)
+                    const band = c.risk_band || (risk < 25 ? "Low" : (risk < 60 ? "Medium" : "High"))
+                    const riskColor = band === "Low" ? THEME.green : (band === "Medium" ? THEME.amber : THEME.red)
+
                     return [
                       <tr key={c.id}
-                          style={{ background: open ? THEME.surfaceAlt : "transparent" }}>
+                          style={{ background: open ? THEME.surfaceAlt : "transparent", borderBottom: `1px solid ${THEME.border}` }}>
                         <Td style={{ color: THEME.textPrimary, fontWeight: 600 }}>
                           {getClaimDisplayName(c)}
+                          {c.is_sampled && (
+                            <span style={{
+                              marginLeft: 6, fontSize: 10, fontWeight: 700, padding: "2px 6px",
+                              borderRadius: R.pill, background: "#ecfdf5", color: "#065f46", border: "1px solid #a7f3d0"
+                            }}>
+                              10% Sample
+                            </span>
+                          )}
                         </Td>
                         <Td>{c.employee_name || "—"}</Td>
                         <Td>
-                          {c.derived_status ? (
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                              {concerning
-                                ? <AlertTriangle size={12} strokeWidth={2.2} color={THEME.amber} />
-                                : <Sparkles size={12} strokeWidth={2} color={THEME.textMuted} />}
-                              <span style={{ ...T.small,
-                                             color: concerning ? THEME.amber : THEME.textMuted }}>
-                                {derived}
-                              </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{
+                              display: "inline-block", width: 8, height: 8, borderRadius: "50%",
+                              background: riskColor
+                            }} />
+                            <span style={{ fontSize: 12, fontWeight: 600, color: THEME.textPrimary }}>
+                              {band} ({risk}/100)
                             </span>
-                          ) : <span style={{ ...T.small, color: THEME.textMuted }}>—</span>}
+                            <span style={{ fontSize: 11, color: THEME.textMuted }}>
+                              · {c.current_lane || c.status}
+                            </span>
+                          </div>
                         </Td>
-                        <Td align="right" mono>{money(c.total_amount)}</Td>
+                        <Td align="right" mono style={{ fontWeight: 600 }}>{money(c.total_amount)}</Td>
                         <Td>{formatClaimDate(c)}</Td>
                         <Td align="right">
                           <Button variant="ghost"
-                                  onClick={() => { setSelected(open ? null : c); setComment("") }}>
-                            {open ? "Close" : "Review"}
+                                  onClick={() => { setSelected(open ? null : c); setComment(""); setAskingInfo(false) }}>
+                            {open ? "Close" : "Review Brief"}
                             <ChevronRight size={12} strokeWidth={2.2}
                                           style={{ transform: open ? "rotate(90deg)" : "none",
                                                    transition: "transform .15s ease" }} />
@@ -148,48 +220,88 @@ export default function ApprovalsPage({ isMobile = false }) {
 
                       open && (
                         <tr key={`${c.id}-review`} style={{ background: THEME.surfaceAlt }}>
-                          <td colSpan={6} style={{ padding: `${S.md}px ${S.lg}px`,
-                                                   borderBottom: `1px solid ${THEME.border}` }}>
-                            {c.ai_summary && (
-                              <div style={{ ...T.body, color: THEME.textPrimary, marginBottom: S.sm }}>
-                                <strong>Audit said:</strong> {c.ai_summary}
+                          <td colSpan={6} style={{ padding: `${S.lg}px ${S.xl}px`,
+                                                   borderBottom: `2px solid ${THEME.border}` }}>
+                            
+                            {/* AI Approver Brief (§4 Step 4) */}
+                            <div style={{
+                              background: THEME.surface, borderRadius: R.md, border: `1px solid ${THEME.border}`,
+                              padding: "16px 18px", marginBottom: S.md, boxShadow: "0 2px 8px rgba(0,0,0,0.04)"
+                            }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, color: THEME.accent, fontWeight: 700, fontSize: 12, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                                  <Sparkles size={14} /> AI Approver Brief
+                                </div>
+                                <span style={{
+                                  fontSize: 11, fontWeight: 700, padding: "3px 8px", borderRadius: R.pill,
+                                  background: c.suggested_action === "Approve" ? "#ecfdf5" : "#fffbeb",
+                                  color: c.suggested_action === "Approve" ? "#065f46" : "#92400e",
+                                  border: `1px solid ${c.suggested_action === "Approve" ? "#a7f3d0" : "#fde68a"}`
+                                }}>
+                                  Suggested: {c.suggested_action || "Review"}
+                                </span>
                               </div>
-                            )}
-                            {c.ai_policy_snippet && (
-                              <div style={{
-                                ...T.small, color: THEME.textSecond, fontStyle: "italic",
-                                borderLeft: `3px solid ${THEME.accent}`, paddingLeft: S.sm,
-                                marginBottom: S.md,
-                              }}>
-                                “{c.ai_policy_snippet}”
+                              <div style={{ fontSize: 13, color: THEME.textPrimary, lineHeight: 1.5, fontWeight: 500 }}>
+                                {c.ai_approver_brief || `₹${Number(c.total_amount || 0).toLocaleString()} · Risk: ${band} (${risk}/100). Evaluated against compiled policy.`}
                               </div>
-                            )}
-
-                            <Input label="Comment (optional, shown to the employee)"
-                                   value={comment} placeholder="Why you decided this way"
-                                   onChange={e => setComment(e.target.value)}
-                                   style={{ borderRadius: R.sm, padding: "9px 11px",
-                                            background: THEME.surface }} />
-
-                            <div style={{ display: "flex", gap: S.sm, flexWrap: "wrap" }}>
-                              <Button variant="primary" disabled={acting === c.id}
-                                      onClick={() => decide(c, "Approved")}>
-                                <CheckCircle2 size={14} strokeWidth={2} />
-                                {acting === c.id ? "Saving…" : "Approve"}
-                              </Button>
-                              <Button variant="danger" disabled={acting === c.id}
-                                      onClick={() => decide(c, "Rejected")}>
-                                <XCircle size={14} strokeWidth={2} /> Reject
-                              </Button>
-                              <Button disabled={acting === c.id}
-                                      onClick={() => decide(c, "Flagged")}>
-                                <AlertTriangle size={14} strokeWidth={1.9} /> Send back
-                              </Button>
+                              {c.ai_summary && (
+                                <div style={{ fontSize: 12, color: THEME.textSecond, marginTop: 6 }}>
+                                  <strong>Audit Note:</strong> {c.ai_summary}
+                                </div>
+                              )}
                             </div>
 
-                            <div style={{ ...T.small, fontSize: 11, color: THEME.textMuted,
-                                          marginTop: S.sm }}>
-                              You cannot decide your own claim — another approver has to.
+                            {/* Info Request Form or Decision Buttons */}
+                            {askingInfo ? (
+                              <div style={{ background: THEME.surface, padding: 14, borderRadius: R.sm, border: `1px solid ${THEME.border}`, marginBottom: S.sm }}>
+                                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6, color: THEME.textPrimary }}>
+                                  Ask Employee for Clarification or Documents:
+                                </div>
+                                <Input
+                                  value={infoQuestion}
+                                  placeholder="e.g. Please upload the tax invoice with company GSTIN instead of UPI receipt."
+                                  onChange={e => setInfoQuestion(e.target.value)}
+                                  style={{ marginBottom: 10 }}
+                                />
+                                <div style={{ display: "flex", gap: 8 }}>
+                                  <Button variant="primary" onClick={() => handleRequestInfo(c)} disabled={acting === c.id}>
+                                    <HelpCircle size={13} /> Send Request (Move to Needs Info)
+                                  </Button>
+                                  <Button onClick={() => setAskingInfo(false)}>Cancel</Button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <Input label="Reviewer Comment (optional, recorded in claim_events)"
+                                       value={comment} placeholder="Reason or justification for this decision"
+                                       onChange={e => setComment(e.target.value)}
+                                       style={{ borderRadius: R.sm, padding: "9px 11px",
+                                                background: THEME.surface, marginBottom: S.sm }} />
+
+                                <div style={{ display: "flex", gap: S.sm, flexWrap: "wrap" }}>
+                                  <Button variant="primary" disabled={acting === c.id}
+                                          onClick={() => decide(c, "Approved")}>
+                                    <CheckCircle2 size={14} strokeWidth={2} />
+                                    {acting === c.id ? "Saving…" : "Approve Claim"}
+                                  </Button>
+                                  <Button disabled={acting === c.id}
+                                          onClick={() => setAskingInfo(true)}>
+                                    <HelpCircle size={14} strokeWidth={1.9} /> Request Info
+                                  </Button>
+                                  <Button disabled={acting === c.id}
+                                          onClick={() => decide(c, "Returned")}>
+                                    <CornerDownLeft size={14} strokeWidth={1.9} /> Return for Correction
+                                  </Button>
+                                  <Button variant="danger" disabled={acting === c.id}
+                                          onClick={() => decide(c, "Rejected")}>
+                                    <XCircle size={14} strokeWidth={2} /> Reject Claim
+                                  </Button>
+                                </div>
+                              </>
+                            )}
+
+                            <div style={{ ...T.small, fontSize: 11, color: THEME.textMuted, marginTop: S.sm }}>
+                              Non-negotiable control: AI never rejects alone, and self-approval is blocked server-side.
                             </div>
                           </td>
                         </tr>

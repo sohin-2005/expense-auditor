@@ -3,6 +3,7 @@ import uuid
 import base64
 from datetime import datetime
 from pathlib import Path
+from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Response, UploadFile
 from ai_provider import AIUnavailableError, TEXT, VISION, call_ai_json
 from config import AUDIT_MAX_TOKENS, OCR_MAX_TOKENS, RECEIPT_PDF_MAX_PAGES, RECEIPT_PDF_TEXT_MAX_CHARS, RECEIPT_URL_TTL_SECONDS
@@ -14,10 +15,16 @@ from domain import mileage
 from domain.money import apply_fx, infer_currency_code, parse_amount_value
 from domain.status import compose_reason, resolve_expense_status
 from domain.util import sanitize_paging
+from domain.rules import evaluate_expense_rules
+from domain.risk import calculate_risk_score, build_explainability_record
+from domain.gst import inspect_gst_compliance
 from services.audit import apply_citation, build_policy_audit_prompt
 from services.claims import sync_claim_status_totals
 from services.policy import build_policy_context, get_policy
-from services.receipts import extract_text_from_pdf, resolve_receipt_url, store_receipt
+from services.receipts import (
+    extract_text_from_pdf, resolve_receipt_url, store_receipt,
+    compute_file_sha256, compute_image_dhash, check_receipt_duplicates, register_receipt_file
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +55,19 @@ async def extract_receipt(
             ".pdf" if "pdf" in mime else ".jpg"
         )
 
-        # Save the original upload. Returns a bucket object path, or a
-        # /uploads/ path if no bucket is reachable.
+        # 1. Byte-level fingerprinting (SHA-256 and Perceptual dHash)
+        file_sha256 = compute_file_sha256(content)
+        image_phash = compute_image_dhash(content)
+
+        # 2. Check for duplicate receipt before expensive OCR
+        is_dup, dup_type, existing_exp_id = check_receipt_duplicates(
+            file_sha256, image_phash, company_id=company_id
+        )
+
+        # Save the original upload to storage volume
         image_url = await offload(store_receipt, content, file.filename or "receipt", mime)
 
+        # OCR Prompt with India GSTIN and Tax Breakdowns (§8)
         ocr_prompt = """Extract receipt info as JSON:
 {
   merchant_name,
@@ -63,11 +79,18 @@ async def extract_receipt(
   payment_type,
   city,
   invoice_number,
+  supplier_gstin,
+  buyer_gstin,
+  cgst,
+  sgst,
+  igst,
+  hsn_sac,
   readable
 }
 
 Rules:
 - Use ISO date when possible (YYYY-MM-DD).
+- For GSTINs, extract full 15-character uppercase alphanumeric strings if present.
 - Use null if a field is not present.
 """
 
@@ -119,47 +142,72 @@ Rules:
             extracted.get("total_amount")
         )
 
-        # AUDIT
-        policy = await offload(get_policy, company_id)
-        expense_payload = {
-            "type": extracted.get("expense_type") or extracted.get("category"),
+        # 3. India GST Compliance & ITC recovery analysis
+        gst_inspection = inspect_gst_compliance(
+            gst_data={
+                "supplier_gstin": extracted.get("supplier_gstin"),
+                "buyer_gstin": extracted.get("buyer_gstin"),
+                "cgst": extracted.get("cgst"),
+                "sgst": extracted.get("sgst"),
+                "igst": extracted.get("igst"),
+                "hsn_sac": extracted.get("hsn_sac"),
+                "invoice_number": extracted.get("invoice_number"),
+            },
+            company_gstin=principal.profile.get("company_gstin"),
+            total_amount=normalized_amount,
+        )
+
+        # 4. Deterministic Policy Rules Evaluation (§6.2)
+        emp_context = {
+            "grade": principal.profile.get("grade", "L3"),
+            "city_tier": principal.profile.get("home_city_tier", "Tier-1"),
+        }
+        draft_exp = {
             "amount": normalized_amount,
             "currency": normalized_currency,
-            "date": extracted.get("date"),
-            "vendor": extracted.get("merchant_name"),
-            "payment_type": extracted.get("payment_type"),
-            "city": extracted.get("city"),
-            "invoice_number": extracted.get("invoice_number"),
-            "business_purpose": business_purpose,
+            "category": extracted.get("category") or extracted.get("expense_type") or "General",
+            "transaction_date": extracted.get("date"),
+            "document_type": "tax_invoice" if gst_inspection.get("has_gst") else "payment_receipt",
+            "receipt_missing": False,
         }
-        policy_context, retrieved = await build_policy_context(
-            company_id, policy, expense_payload)
-        audit_prompt = build_policy_audit_prompt(
-            policy_context, expense_payload, cited=bool(retrieved))
+        rule_result = evaluate_expense_rules(draft_exp, employee_context=emp_context)
 
-        try:
-            audit = await call_ai_json(
-                messages=[{"role": "user", "content": audit_prompt}],
-                task=TEXT,
-                max_tokens=AUDIT_MAX_TOKENS,
-                temperature=0,
-            )
-            audit = apply_citation(audit, retrieved)
-        except Exception:
-            audit = {
-                "status": "Flagged",
-                "reason": "AI policy audit temporarily unavailable. Expense saved for manual review.",
-                "policy_snippet": "Policy check unavailable",
-                "risk_level": "Medium",
-            }
+        # Collect detected fraud/anomaly signals
+        signals_detected = []
+        if is_dup and dup_type == "exact_file_sha":
+            signals_detected.append("duplicate_file_sha")
+        elif is_dup and dup_type == "perceptual_hash_match":
+            signals_detected.append("duplicate_perceptual_hash")
 
-        # SAVE
+        # 5. Risk Scoring & Explainability Record (§6.4 & §6.5)
+        risk_score, risk_band, signals_applied = calculate_risk_score(
+            rule_result, draft_exp, signals_detected=signals_detected
+        )
+
+        expense_id = str(uuid.uuid4())
+        explainability = build_explainability_record(
+            expense_id=expense_id,
+            policy_version=1,
+            rule_result=rule_result,
+            risk_score=risk_score,
+            risk_band=risk_band,
+            signals=signals_applied,
+            recommended_lane="auto" if risk_band == "Low" else "manager",
+        )
+
+        # 6. Save Expense Record
+        status = "Approved" if rule_result.is_compliant and not is_dup else "Flagged"
+        reason = (
+            f"Policy violation: {rule_result.violations[0].message}"
+            if rule_result.violations
+            else (f"Duplicate receipt ({dup_type})" if is_dup else "Within policy limits.")
+        )
+
         expense = {
-            "id": str(uuid.uuid4()),
+            "id": expense_id,
             "employee_id": str(user.id),
             "employee_name": employee_name,
             "company_id": company_id,
-            # Canonical/manual-entry aligned fields (for dashboard tables)
             "expense_type": extracted.get("expense_type") or extracted.get("category"),
             "transaction_date": extracted.get("date"),
             "vendor_name": extracted.get("merchant_name"),
@@ -167,54 +215,56 @@ Rules:
             "payment_type": extracted.get("payment_type"),
             "invoice_number": extracted.get("invoice_number"),
             "receipt_url": image_url,
-            # OCR-native fields (kept for compatibility)
             "merchant_name": extracted.get("merchant_name"),
             "date": extracted.get("date"),
             "amount": normalized_amount,
             "currency": normalized_currency,
             "category": extracted.get("category"),
             "business_purpose": business_purpose,
-            "status": resolve_expense_status(
-                audit.get("status"),
-                reason=audit.get("reason"),
-                amount=normalized_amount,
-                allowed_limit=audit.get("allowed_limit"),
-                detected_amount=audit.get("detected_amount"),
-                over_limit_by=audit.get("over_limit_by"),
-            ),
-            "risk_level": audit.get("risk_level"),
-            "reason": compose_reason(
-                audit,
-                normalized_amount,
-                normalized_currency,
-                extracted.get("expense_type") or extracted.get(
-                    "category") or "expense"
-            ),
-            "policy_snippet": audit.get("policy_snippet"),
-            # Provenance: which chunk of which policy version justified this,
-            # and whether that citation was actually verifiable.
-            "policy_chunk_id": audit.get("policy_chunk_id"),
-            "policy_section": audit.get("policy_section"),
-            "citation_verified": audit.get("citation_verified"),
+            "status": status,
+            "risk_level": risk_band,
+            "risk_score": risk_score,
+            "reason": reason,
+            "policy_snippet": rule_result.violations[0].source_clause if rule_result.violations else None,
+            "gst": gst_inspection,
+            "audit": explainability,
             "claim_id": claim_id or None,
             "image_url": image_url,
             "created_at": datetime.utcnow().isoformat()
         }
 
         expense = await offload(apply_fx, expense)
-        expense = await offload(apply_duplicate_check, expense)
-        duplicate_of = expense.pop("duplicate_of", None)
+        if is_dup:
+            expense["duplicate_of"] = existing_exp_id
+
         await offload(insert_row, "expenses", expense, "Expense")
+
+        # 7. Register receipt fingerprint evidence
+        register_receipt_file(
+            expense_id=expense_id,
+            storage_path=image_url,
+            sha256=file_sha256,
+            phash=image_phash,
+            mime=mime,
+            size_bytes=len(content),
+            company_id=company_id,
+        )
+
         if claim_id:
             await offload(sync_claim_status_totals, claim_id)
-        return {"success": True, "data": expense, "duplicate_of": duplicate_of}
+
+        return {
+            "success": True,
+            "data": expense,
+            "duplicate_of": existing_exp_id if is_dup else None,
+            "risk_score": risk_score,
+            "risk_band": risk_band,
+            "gst_info": gst_inspection,
+        }
 
     except HTTPException:
         raise
     except AIUnavailableError as e:
-        # A provider outage is not the caller's fault and is not permanent.
-        # Say so precisely; a generic 500 sent users hunting for bugs that
-        # were never in their receipt.
         logger.error("receipt AI unavailable task=%s failures=%s", e.task, e.failures)
         if e.task == VISION:
             detail = ("Image scanning is temporarily unavailable — please try "
@@ -224,8 +274,6 @@ Rules:
                       "try again shortly.")
         raise HTTPException(status_code=503, detail=detail)
     except Exception as e:
-        # Genuinely unexpected. Log the detail server-side; do not leak
-        # internals such as database constraint names to the client.
         logger.exception("receipt processing failed")
         raise HTTPException(
             status_code=500,
@@ -695,3 +743,87 @@ def declare_missing_receipt(
 
     logger.info("missing receipt declared expense=%s by=%s", expense_id, principal.id)
     return {"success": True, "expense": res.data[0]}
+
+
+# ── EXPLAINABILITY RECORD & LINE DECISION (§6.5 & §5) ───────────────
+
+
+@router.get("/expenses/{expense_id}/audit")
+def get_expense_audit(
+    expense_id: str,
+    principal: Principal = Depends(get_principal),
+):
+    """Retrieve immutable Explainability Record (§6.5) for an expense."""
+    res = db().table("expenses").select("*").eq("id", expense_id).limit(1).execute()
+    rows = res.data or []
+    if not rows:
+        raise HTTPException(404, "Expense not found")
+    expense = rows[0]
+
+    if str(expense.get("company_id") or "default") != principal.company_id:
+        raise HTTPException(404, "Expense not found")
+
+    # If audit JSON is stored, return directly
+    audit_data = expense.get("audit")
+    if audit_data:
+        return {"expense_id": expense_id, "audit": audit_data}
+
+    # Construct dynamic explainability if legacy row
+    emp_context = {
+        "grade": principal.profile.get("grade", "L3"),
+        "city_tier": principal.profile.get("home_city_tier", "Tier-1"),
+    }
+    rule_res = evaluate_expense_rules(expense, employee_context=emp_context)
+    score, band, signals = calculate_risk_score(rule_res, expense)
+    record = build_explainability_record(
+        expense_id=expense_id,
+        policy_version=1,
+        rule_result=rule_res,
+        risk_score=score,
+        risk_band=band,
+        signals=signals,
+        recommended_lane="auto" if band == "Low" else "manager",
+    )
+    return {"expense_id": expense_id, "audit": record}
+
+
+@router.post("/expenses/{expense_id}/decision")
+def decide_expense_line(
+    expense_id: str,
+    status: str = Body(..., embed=True),
+    approved_amount: Optional[float] = Body(None, embed=True),
+    comment: str = Body("", embed=True),
+    principal: Principal = Depends(get_principal),
+):
+    """Line-level approval, partial approval, or rejection by reviewer."""
+    if not principal.is_privileged:
+        raise HTTPException(403, "Only managers or finance can make line-item decisions.")
+
+    res = db().table("expenses").select("*").eq("id", expense_id).limit(1).execute()
+    rows = res.data or []
+    if not rows:
+        raise HTTPException(404, "Expense not found")
+    expense = rows[0]
+
+    if str(expense.get("company_id") or "default") != principal.company_id:
+        raise HTTPException(404, "Expense not found")
+
+    # No self-decision
+    if str(expense.get("employee_id") or "") == principal.id:
+        raise HTTPException(403, "Self-approval violation: You cannot decide your own expense line.")
+
+    target_status = "Approved" if status in {"Approved", "approve"} else ("Rejected" if status in {"Rejected", "reject"} else "Flagged")
+    update_data = {"status": target_status}
+    if approved_amount is not None:
+        update_data["approved_amount"] = round(float(approved_amount), 2)
+    if comment:
+        update_data["reason"] = comment
+
+    upd = db().table("expenses").update(update_data).eq("id", expense_id).execute()
+    updated_exp = upd.data[0] if upd.data else expense
+
+    claim_id = expense.get("claim_id")
+    if claim_id:
+        sync_claim_status_totals(claim_id)
+
+    return {"success": True, "expense": updated_exp}

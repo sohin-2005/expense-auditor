@@ -47,8 +47,9 @@ const SHARED = {
   Th: "components/ui", Td: "components/ui", EmptyState: "components/ui",
   RoleBadge: "components/ui", Notice: "components/ui",
 
-  supabase: "supabase", readPersistedSession: "supabase",
-  clearPersistedSession: "supabase",
+  getStoredToken: "lib/auth", getUser: "lib/auth", getProfile: "lib/auth",
+  saveSession: "lib/auth", clearSession: "lib/auth", fetchMe: "lib/auth",
+  logout: "lib/auth", login: "lib/auth", register: "lib/auth",
 
   useState: "react", useEffect: "react", useRef: "react", useMemo: "react",
   useCallback: "react", forwardRef: "react", lazy: "react", Suspense: "react",
@@ -112,8 +113,13 @@ function declaredNames(src) {
   return names
 }
 
-/** "../lib/format" or "./lib/format.js" -> "lib/format" */
-function normalizeSpec(spec) {
+/** "../lib/format" or "./api" -> normalized relative to SRC */
+function normalizeSpec(spec, fromFile) {
+  if (PACKAGES.has(spec)) return spec
+  if (spec.startsWith(".")) {
+    const abs = join(fromFile, "..", spec)
+    return relative(SRC, abs).replace(/\\/g, "/").replace(/\.jsx?$/, "")
+  }
   return spec.replace(/^(?:\.\.?\/)+/, "").replace(/\.jsx?$/, "")
 }
 
@@ -139,7 +145,7 @@ for (const file of walk(SRC)) {
     const spec = sources.get(name)
     if (!spec) {
       missing.push({ name, home })
-    } else if (!PACKAGES.has(home) && normalizeSpec(spec) !== home) {
+    } else if (!PACKAGES.has(home) && normalizeSpec(spec, file) !== home) {
       wrongSource.push({ name, home, spec })
     }
   }

@@ -1,9 +1,10 @@
 import { useState, useEffect, lazy, Suspense } from "react"
 import axios from "axios"
-import { supabase, readPersistedSession, clearPersistedSession } from "./supabase"
+import { getToken as getStoredToken, getUser as getStoredUser, getProfile as getStoredProfile, saveSession, clearSession, fetchMe, logout } from "./lib/auth"
 import { API, API_TIMEOUT_MS, API_CONFIG_ERROR, getToken, rememberSession, SPLASH_FLOOR_MS } from "./lib/api"
 import { THEME, BRAND_NAME, BRAND_LOGO } from "./theme/tokens"
 import { useIsMobile } from "./lib/useIsMobile"
+import { WifiOff } from "lucide-react"
 
 // Eager: the shell itself. AuthPage is the first thing a signed-out visitor
 // sees, and Sidebar is on screen for every signed-in one, so code-splitting
@@ -11,11 +12,7 @@ import { useIsMobile } from "./lib/useIsMobile"
 import AuthPage from "./pages/AuthPage"
 import Sidebar from "./pages/Sidebar"
 
-// Lazy: one chunk per route. An employee never opens Approvals or the Finance
-// Dashboard, and previously downloaded and parsed both on first paint --
-// everything lived in one 3.6k-line module. Modals and cards used by a page
-// (CreateClaimModal, AddExpenseModal, PolicyAskCard) ride along in that page's
-// own chunk because the page imports them directly.
+// Lazy: one chunk per route.
 const Dashboard = lazy(() => import("./pages/Dashboard"))
 const NotificationsPage = lazy(() => import("./pages/NotificationsPage"))
 const TripPlannerPage = lazy(() => import("./pages/TripPlannerPage"))
@@ -32,10 +29,8 @@ const SystemPage = lazy(() => import("./pages/SystemPage"))
 const MileagePage = lazy(() => import("./pages/MileagePage"))
 const ProfilePage = lazy(() => import("./pages/ProfilePage"))
 const AdminDashboard = lazy(() => import("./pages/AdminDashboard"))
+const SettlementPage = lazy(() => import("./pages/SettlementPage"))
 
-// Shown while a route chunk is in flight. Deliberately plain: on a warm cache
-// these resolve in a frame or two, and a spinner that flashes reads worse than
-// a line of text.
 function RouteFallback() {
   return (
     <div style={{ padding: 60, textAlign: "center", color: THEME.textMuted, fontSize: 13 }}>
@@ -46,15 +41,15 @@ function RouteFallback() {
 
 export default function App() {
   const isMobile = useIsMobile(900)
-  // Seeded straight from localStorage, synchronously, so a signed-in user paints the
-  // app on the first frame. Waiting on supabase.auth.getSession() here is what made
-  // every load sit at the splash for the full restore timeout: that call queues on a
-  // navigator lock that stays contended across tabs and, once wedged, never clears.
-  const [session, setSession] = useState(readPersistedSession)
-  const [profile, setProfile] = useState(null)
+  const [session, setSession] = useState(() => {
+    const token = getStoredToken()
+    const user = getStoredUser()
+    return token ? { access_token: token, user } : null
+  })
+  const [profile, setProfile] = useState(() => getStoredProfile())
   const [page, setPage] = useState("dashboard")
   const [currentClaim, setCurrentClaim] = useState(null)
-  const [loading, setLoading] = useState(() => !readPersistedSession())
+  const [loading, setLoading] = useState(() => !getStoredToken())
   const [apiError, setApiError] = useState("")
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   // What the SERVER says this caller may do. The UI used to derive its
@@ -130,70 +125,36 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    const loadProfile = async (sess) => {
-      if (!sess?.user?.id) {
-        setProfile(null)
-        return
-      }
-
-      try {
-        const { data } = await supabase.from("profiles").select("*").eq("id", sess.user.id).single()
-        if (data) {
-          setProfile(data)
-          return
-        }
-      } catch {}
-
-      const emailPrefix = sess.user.email?.split("@")[0]
-      const fallbackName = sess.user.user_metadata?.full_name || sess.user.user_metadata?.name || emailPrefix || "User"
-      setProfile({
-        id: sess.user.id,
-        full_name: fallbackName,
-        role: "employee",
-        company_id: "default",
-      })
-    }
-
     let cancelled = false
-
-    // No getSession() call here on purpose. It queues on the SDK's navigator lock,
-    // which stays wedged across tabs, so it reliably never resolved and held the whole
-    // app at the splash. The session was already seeded from storage above; the SDK
-    // emits INITIAL_SESSION through this listener once its own init completes, plus
-    // TOKEN_REFRESHED on every silent refresh, so the lock resolving is an upgrade
-    // rather than something first paint depends on.
-    const seeded = readPersistedSession()
-    rememberSession(seeded)
-    if (seeded) loadProfile(seeded)
-
-    // Floor under the splash for the no-stored-session case, where the SDK's own
-    // INITIAL_SESSION is the only thing that would clear it — and that event is itself
-    // behind the lock. Showing the login form a beat early costs nothing: if a session
-    // does arrive afterwards, the listener above renders straight into the app.
-    const splashFloor = setTimeout(() => {
-      if (!cancelled) setLoading(false)
-    }, SPLASH_FLOOR_MS)
-
-    const { data: authListener } = supabase.auth.onAuthStateChange(async (_e, session) => {
-      if (cancelled) return
-      rememberSession(session)
-      setSession(session)
-      // Whatever the event says is now authoritative — including a null session, which
-      // is how a sign-out in another tab reaches this one.
-      setLoading(false)
-      if (!session) {
-        setProfile(null)
-        setPage("dashboard")
+    const initAuth = async () => {
+      const token = getStoredToken()
+      if (!token) {
+        setLoading(false)
         return
       }
-      await loadProfile(session)
-    })
-
-    return () => {
-      cancelled = true
-      clearTimeout(splashFloor)
-      authListener.subscription.unsubscribe()
+      rememberSession({ access_token: token })
+      try {
+        const data = await fetchMe()
+        if (cancelled) return
+        if (data) {
+          setSession({ access_token: token, user: data.user })
+          setProfile(data.profile)
+        } else {
+          setSession(null)
+          setProfile(null)
+        }
+      } catch (e) {
+        if (cancelled) return
+        if (e.response?.status === 401) {
+          setSession(null)
+          setProfile(null)
+        }
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
     }
+    initAuth()
+    return () => { cancelled = true }
   }, [])
 
   useEffect(() => {
@@ -207,8 +168,6 @@ export default function App() {
         })
         if (!cancelled) setCapabilities(r.data?.capabilities || {})
       } catch {
-        // A failed capability read must not lock anyone out of their own work:
-        // fall back to the employee set, which every account has.
         if (!cancelled) setCapabilities({})
       }
     }
@@ -216,23 +175,12 @@ export default function App() {
     return () => { cancelled = true }
   }, [session?.user?.id])
 
-  const handleLogout = async () => {
-    // signOut() goes through the same wedged navigator lock as getSession(), so
-    // awaiting it before clearing state is why the button appeared dead. Sign out
-    // locally first — dropping the session state and the stored token is what actually
-    // logs the user out of this browser — then let the SDK's own call settle whenever
-    // it can. If it never does, the user is still signed out here and on reload.
+  const handleLogout = () => {
+    logout()
     setSession(null)
     setProfile(null)
     setPage("dashboard")
     rememberSession(null)
-    clearPersistedSession()
-
-    try {
-      await supabase.auth.signOut()
-    } catch (err) {
-      console.error("Server-side sign-out did not complete:", err)
-    }
   }
 
   if (loading) return (
@@ -274,7 +222,15 @@ export default function App() {
   if (!session) return (
     <div>
       {apiBanner}
-      <AuthPage onAuth={(user, sess, prof) => { setSession(sess); setProfile(prof) }} />
+      <AuthPage onAuth={(user, sess, prof) => {
+        setSession(sess)
+        setProfile(prof)
+        const role = String(prof?.role || "").toLowerCase()
+        if (role === "admin") setPage("people")
+        else if (role === "finance") setPage("settlement")
+        else if (role === "manager") setPage("approvals")
+        else setPage("dashboard")
+      }} />
     </div>
   )
 
@@ -320,7 +276,12 @@ export default function App() {
             >
               ☰ Menu
             </button>
-            <div style={{ fontWeight: 700, letterSpacing: "0.02em" }}><span style={{ color: "#111827" }}>AUDI</span><span style={{ color: "#4d7a00" }}>XA</span></div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <img src="/audixa-mark.svg?v=20260919-v4" alt="" width={18} height={18} />
+              <span style={{ fontFamily: "var(--font-logo, 'Maggle', serif)", fontSize: 19, color: THEME.creole }}>
+                audixa
+              </span>
+            </div>
           </div>
         )}
 
@@ -341,6 +302,7 @@ export default function App() {
           {page === "analytics"    && <AnalyticsPage profile={profile} capabilities={capabilities} isMobile={isMobile} />}
           {page === "approvals"    && <ApprovalsPage />}
           {page === "finance"      && <FinanceDashboard profile={profile} capabilities={capabilities} setPage={setPage} />}
+          {page === "settlement"   && <SettlementPage profile={profile} capabilities={capabilities} />}
           {page === "policy"       && <PolicyPage session={session} profile={profile} capabilities={capabilities} />}
           {page === "people"       && <PeoplePage profile={profile} />}
           {page === "system"       && <SystemPage />}

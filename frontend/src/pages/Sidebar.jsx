@@ -2,9 +2,10 @@ import { useState, useEffect } from "react"
 import {
   LayoutGrid, Bell, Compass, ClipboardList, Receipt, BarChart3,
   BadgeCheck, ChartNoAxesColumn, ScrollText, LogOut, Users, Settings2,
-  PanelLeftClose, PanelLeftOpen, ScanLine, Car, UserCog,
+  PanelLeftClose, PanelLeftOpen, ScanLine, Car, UserCog, Coins,
 } from "lucide-react"
-import { supabase } from "../supabase"
+import axios from "axios"
+import { API, getToken } from "../lib/api"
 import { THEME, S, R, T, SHADOW, BRAND_LOGO, roleStyle } from "../theme/tokens"
 
 const RAIL = 62
@@ -40,6 +41,7 @@ const GROUPS = [
     items: [
       { id: "approvals", Icon: BadgeCheck, label: "Approvals", needs: "approve_claims" },
       { id: "finance", Icon: ChartNoAxesColumn, label: "Finance Desk", needs: "view_company_analytics" },
+      { id: "settlement", Icon: Coins, label: "Payout Batches", needs: "approve_claims" },
     ],
   },
   {
@@ -90,15 +92,15 @@ export default function Sidebar({
     setSaving(true); setMsg("")
     try {
       if (profile?.id) {
-        // full_name only. role and company_id are pinned server-side; sending
-        // them would be silently discarded and make this claim a save that
-        // did not happen.
-        await supabase.from("profiles").update({ full_name: next }).eq("id", profile.id)
+        const token = await getToken()
+        await axios.patch(`${API}/profile`, { full_name: next }, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
       }
       onProfileUpdate?.({ ...(profile || {}), full_name: next })
       setEditing(false)
     } catch (e) {
-      setMsg(e?.message || "Could not save")
+      setMsg(e?.response?.data?.detail || e?.message || "Could not save")
     }
     setSaving(false)
   }
@@ -134,11 +136,10 @@ export default function Sidebar({
         borderBottom: `1px solid ${THEME.border}`, minHeight: 54,
       }}>
         <div style={{ display: "flex", alignItems: "center", gap: S.sm, minWidth: 0 }}>
-          <img src={BRAND_LOGO} alt="" width={24} height={24} style={{ borderRadius: R.sm, flexShrink: 0 }} />
+          <img src="/audixa-mark.svg?v=20260919-v4" alt="" width={24} height={24} style={{ borderRadius: R.sm, flexShrink: 0 }} />
           {showLabels && (
-            <span style={{ fontWeight: 800, letterSpacing: "0.04em", fontSize: 14 }}>
-              <span style={{ color: THEME.textPrimary }}>AUDI</span>
-              <span style={{ color: THEME.accent }}>XA</span>
+            <span style={{ fontFamily: "var(--font-logo)", fontWeight: 400, fontSize: 18, letterSpacing: "-0.01em", color: THEME.textPrimary }}>
+              audixa
             </span>
           )}
         </div>
@@ -296,6 +297,6 @@ const miniBtn = (primary) => ({
   padding: "5px 10px", fontSize: 11.5, fontWeight: 700, borderRadius: R.sm,
   cursor: "pointer", fontFamily: "inherit",
   border: primary ? "none" : `1px solid ${THEME.border}`,
-  background: primary ? "linear-gradient(135deg, #76b900 0%, #5a8c00 100%)" : THEME.surface,
-  color: primary ? "#0b1005" : THEME.textSecond,
+  background: primary ? "linear-gradient(135deg, #C6E385 0%, #aed366 100%)" : THEME.surface,
+  color: primary ? "#1F0E06" : THEME.textSecond,
 })

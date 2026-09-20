@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="#1F0E06" />
+  <rect x="24" y="24" width="464" height="464" rx="104" stroke="#C6E385" stroke-opacity="0.3" stroke-width="3" />
+  <!-- Architectural Monogram "A" -->
+  <polygon points="256,96 212,96 100,416 164,416 220,256 256,164" fill="#FFFFFF" />
+  <polygon points="256,96 300,96 412,416 348,416 292,256 256,164" fill="#FFFFFF" />
+  <!-- Verification Checkmark in Yellow Green (#C6E385) -->
+  <polygon points="124,288 166,252 232,330 388,144 434,182 238,414" fill="#C6E385" />
+</svg>

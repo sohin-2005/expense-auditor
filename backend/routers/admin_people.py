@@ -5,12 +5,15 @@ roster, roles, system status and exchange rates; this is the drill-down, and
 keeping the two apart is what stops admin.py becoming the next main.py.
 """
 import logging
+import uuid
+import bcrypt
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Response, UploadFile
 
 import config
-from db import db, fetch_all_rows, require_supabase
+from db import db, fetch_all_rows, get_pool, require_supabase
 from deps import invalidate_profile, Principal, load_profile, require_admin
+from domain.roster import generate_roster_template_xlsx, parse_roster_file
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +42,14 @@ def _same_company_profile(user_id: str, principal: Principal) -> dict:
 
 
 def _email_of(user_id: str):
-    """Look up one email.
-
-    get_user_by_id, not list_users(): the old form fetched EVERY auth user in
-    the project and linear-scanned it, which cost ~1s on this deployment and
-    grows with the user table rather than with the request.
-    """
+    """Look up one email from users table."""
     try:
-        result = require_supabase().auth.admin.get_user_by_id(str(user_id))
-        return str(getattr(result.user, "email", "") or "") or None
+        pool = get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT email FROM public.users WHERE id = %s", (str(user_id),))
+                row = cur.fetchone()
+                return row["email"] if row else None
     except Exception:
         logger.warning("could not read email for %s", user_id, exc_info=True)
     return None
@@ -208,34 +210,218 @@ def remove_user(
 
     try:
         db().table("profiles").delete().eq("id", user_id).execute()
+        db().table("users").delete().eq("id", user_id).execute()
     except Exception:
-        logger.exception("profile delete failed for %s", user_id)
+        logger.exception("user delete failed for %s", user_id)
         raise HTTPException(status_code=503, detail="Could not remove that person.")
 
-    # The auth row lives in a different system and needs a permission the
-    # service role does not always hold. Its failure must not undo the
-    # removal -- with no profile row the account cannot reach anything.
-    auth_removed = True
-    try:
-        require_supabase().auth.admin.delete_user(user_id)
-    except Exception as e:
-        auth_removed = False
-        logger.warning("auth user %s not deleted: %s", user_id, str(e)[:120])
-
     invalidate_profile(user_id)
-    logger.info("user removed %s by=%s transferred=%d auth_removed=%s",
-                user_id, principal.id, moved, auth_removed)
+    logger.info("user removed %s by=%s transferred=%d", user_id, principal.id, moved)
 
-    detail = "Access revoked and profile removed."
+    detail = "Access revoked, profile and user account removed."
     detail += (f" {moved} record(s) reassigned." if moved
                else " Their expenses and claims were kept.")
-    if not auth_removed:
-        detail += (" The sign-in record could not be deleted automatically — "
-                   "remove it in the Supabase dashboard if you need it gone.")
 
     return {
         "success": True,
         "records_transferred": moved,
-        "auth_account_removed": auth_removed,
+        "auth_account_removed": True,
         "detail": detail,
+    }
+
+
+# ───────────────── EMPLOYEE ROSTER & BULK IMPORT ─────────────────
+
+
+@router.get("/admin/roster/template")
+def download_roster_template(principal: Principal = Depends(require_admin)):
+    """Download the branded sample .xlsx spreadsheet template for bulk employee onboarding."""
+    xlsx_bytes = generate_roster_template_xlsx()
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": "attachment; filename=audixa_employee_roster_template.xlsx"
+        },
+    )
+
+
+@router.get("/admin/roster")
+def list_roster(principal: Principal = Depends(require_admin)):
+    """List all employee roster records for the caller's company."""
+    pool = get_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT r.id, r.employee_id_code, r.email, r.full_name, r.role,
+                       r.department, r.status, r.user_id, r.created_at,
+                       CASE WHEN u.id IS NOT NULL THEN true ELSE false END as is_registered,
+                       u.must_set_password
+                FROM public.company_roster r
+                LEFT JOIN public.users u ON u.id = r.user_id OR lower(u.email) = lower(r.email)
+                WHERE r.company_id = %s
+                ORDER BY r.created_at DESC
+                """,
+                (principal.company_id,),
+            )
+            rows = cur.fetchall()
+
+    by_role = {}
+    registered_count = 0
+    for r in rows:
+        role = str(r["role"]).lower()
+        by_role[role] = by_role.get(role, 0) + 1
+        if r.get("is_registered"):
+            registered_count += 1
+
+    return {
+        "roster": rows,
+        "total": len(rows),
+        "registered": registered_count,
+        "by_role": by_role,
+        "company_id": principal.company_id,
+    }
+
+
+@router.post("/admin/roster/upload")
+async def upload_roster(
+    file: UploadFile = File(...),
+    principal: Principal = Depends(require_admin),
+):
+    """Upload and parse an .xlsx or .csv employee spreadsheet to bulk import into company roster."""
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    try:
+        parsed_records = parse_roster_file(file_bytes, file.filename or "roster.xlsx")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Failed to parse roster file: %s", e)
+        raise HTTPException(status_code=400, detail=f"Could not parse spreadsheet: {str(e)}")
+
+    pool = get_pool()
+    imported = 0
+    updated = 0
+    pre_provisioned = 0
+
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            for rec in parsed_records:
+                email = str(rec["email"]).lower().strip()
+                name = str(rec["full_name"]).strip()
+                emp_code = rec.get("employee_id_code")
+                role = rec.get("role") or "employee"
+                dept = rec.get("department") or "General"
+                temp_pwd = rec.get("temp_password")
+
+                # Upsert into company_roster
+                cur.execute(
+                    """
+                    INSERT INTO public.company_roster (
+                        company_id, employee_id_code, email, full_name, role, department, status, temp_password
+                    ) VALUES (%s, %s, %s, %s, %s, %s, 'active', %s)
+                    ON CONFLICT (company_id, email) DO UPDATE
+                    SET employee_id_code = COALESCE(EXCLUDED.employee_id_code, public.company_roster.employee_id_code),
+                        full_name = EXCLUDED.full_name,
+                        role = EXCLUDED.role,
+                        department = EXCLUDED.department,
+                        temp_password = COALESCE(EXCLUDED.temp_password, public.company_roster.temp_password)
+                    RETURNING (xmax = 0) AS is_new
+                    """,
+                    (principal.company_id, emp_code, email, name, role, dept, temp_pwd),
+                )
+                res = cur.fetchone()
+                if res and res.get("is_new"):
+                    imported += 1
+                else:
+                    updated += 1
+
+                # If temporary password provided and user account doesn't exist yet, pre-create user with must_set_password = True
+                if temp_pwd:
+                    cur.execute("SELECT id FROM public.users WHERE email = %s", (email,))
+                    existing = cur.fetchone()
+                    if not existing:
+                        uid = str(uuid.uuid4())
+                        pw_hash = bcrypt.hashpw(temp_pwd.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+                        cur.execute(
+                            "INSERT INTO public.users (id, email, password_hash, must_set_password) VALUES (%s, %s, %s, true)",
+                            (uid, email, pw_hash),
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO public.profiles (
+                                id, full_name, role, company_id, department, employee_id_code
+                            ) VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (id) DO NOTHING
+                            """,
+                            (uid, name, role, principal.company_id, dept, emp_code),
+                        )
+                        cur.execute(
+                            "UPDATE public.company_roster SET user_id = %s, status = 'active' WHERE company_id = %s AND email = %s",
+                            (uid, principal.company_id, email),
+                        )
+                        pre_provisioned += 1
+
+            conn.commit()
+
+    return {
+        "success": True,
+        "total_parsed": len(parsed_records),
+        "imported": imported,
+        "updated": updated,
+        "pre_provisioned_accounts": pre_provisioned,
+        "message": f"Processed {len(parsed_records)} employees ({imported} added, {updated} updated). All will be automatically approved upon registration.",
+    }
+
+
+@router.post("/admin/roster/invite")
+def invite_employee(
+    email: str = Body(..., embed=True),
+    full_name: str = Body(..., embed=True),
+    role: str = Body("employee", embed=True),
+    department: str = Body("General", embed=True),
+    employee_id_code: str = Body(None, embed=True),
+    principal: Principal = Depends(require_admin),
+):
+    """Directly add a single employee or role to the company roster."""
+    clean_email = str(email or "").strip().lower()
+    clean_name = str(full_name or "").strip()
+    clean_role = str(role or "employee").strip().lower()
+    if clean_role not in ("employee", "manager", "finance", "admin"):
+        clean_role = "employee"
+
+    if not clean_email or "@" not in clean_email:
+        raise HTTPException(status_code=400, detail="A valid email is required.")
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Full name is required.")
+
+    pool = get_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO public.company_roster (
+                    company_id, employee_id_code, email, full_name, role, department, status
+                ) VALUES (%s, %s, %s, %s, %s, %s, 'active')
+                ON CONFLICT (company_id, email) DO UPDATE
+                SET full_name = EXCLUDED.full_name,
+                    role = EXCLUDED.role,
+                    department = EXCLUDED.department,
+                    employee_id_code = COALESCE(EXCLUDED.employee_id_code, public.company_roster.employee_id_code)
+                RETURNING id
+                """,
+                (principal.company_id, employee_id_code, clean_email, clean_name, clean_role, department),
+            )
+            row = cur.fetchone()
+            conn.commit()
+
+    return {
+        "success": True,
+        "id": row["id"] if row else None,
+        "email": clean_email,
+        "role": clean_role,
+        "message": f"{clean_name} ({clean_email}) added to roster as {clean_role}. They are pre-approved to sign up.",
     }

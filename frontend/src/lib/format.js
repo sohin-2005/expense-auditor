@@ -15,7 +15,7 @@ export const getClaimDisplayName = (claim) => {
 export const STATUS_STYLES = {
   Draft: { bg: "rgba(107,114,128,0.14)", text: "#4b5563", dot: "#6b7280" },
   "Pending Approval": { bg: "rgba(245,158,11,0.16)", text: "#b45309", dot: "#f59e0b" },
-  Approved: { bg: "rgba(118,185,0,0.16)", text: "#4d7a00", dot: "#76b900" },
+  Approved: { bg: "rgba(198,227,133,0.24)", text: "#496b12", dot: "#C6E385" },
   Rejected: { bg: "rgba(220,38,38,0.10)", text: "#dc2626", dot: "#dc2626" },
   Flagged: { bg: "rgba(245,158,11,0.16)", text: "#b45309", dot: "#f59e0b" },
 }

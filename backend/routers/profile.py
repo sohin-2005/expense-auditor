@@ -5,8 +5,9 @@ from datetime import datetime
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 
+import bcrypt
 import config
-from db import db, offload, require_supabase, verify_password
+from db import db, get_pool, offload, verify_password
 from deps import Principal, get_principal
 from domain.credentials import (SECURITY_QUESTIONS, hash_answer,
                                 validate_password)
@@ -33,15 +34,9 @@ EDITABLE = ("full_name", "phone", "job_title", "company_name")
 def _avatar_url(path):
     if not path:
         return None
-    try:
-        res = require_supabase().storage.from_(AVATAR_BUCKET).create_signed_url(
-            path, AVATAR_URL_TTL_SECONDS)
-    except Exception:
-        logger.warning("could not sign avatar %r", path, exc_info=True)
-        return None
-    if isinstance(res, dict):
-        return res.get("signedURL") or res.get("signedUrl") or res.get("signed_url")
-    return None
+    if path.startswith("http://") or path.startswith("https://") or path.startswith("/uploads/"):
+        return path
+    return f"/uploads/{path}"
 
 
 def _shape(profile: dict, email: str | None) -> dict:
@@ -62,15 +57,14 @@ def _shape(profile: dict, email: str | None) -> dict:
 
 
 def _email_of(user_id: str):
-    """Look up one email.
-
-    get_user_by_id, not list_users(): the old form fetched EVERY auth user in
-    the project and linear-scanned it, which cost ~1s on this deployment and
-    grows with the user table rather than with the request.
-    """
+    """Look up one email from users table."""
     try:
-        result = require_supabase().auth.admin.get_user_by_id(str(user_id))
-        return str(getattr(result.user, "email", "") or "") or None
+        pool = get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT email FROM public.users WHERE id = %s", (str(user_id),))
+                row = cur.fetchone()
+                return row["email"] if row else None
     except Exception:
         logger.warning("could not read email for %s", user_id, exc_info=True)
     return None
@@ -170,11 +164,11 @@ async def upload_avatar(
             status_code=413,
             detail=f"Keep the image under {MAX_AVATAR_BYTES // (1024 * 1024)} MB.")
 
-    path = f"{principal.id}/{uuid.uuid4().hex}{ALLOWED_AVATAR_TYPES[mime]}"
+    avatar_filename = f"avatar_{principal.id}_{uuid.uuid4().hex[:8]}{ALLOWED_AVATAR_TYPES[mime]}"
+    avatar_disk_path = config.UPLOAD_DIR / avatar_filename
 
     def _store():
-        require_supabase().storage.from_(AVATAR_BUCKET).upload(
-            path=path, file=content, file_options={"content-type": mime})
+        avatar_disk_path.write_bytes(content)
 
     try:
         await offload(_store)
@@ -182,8 +176,9 @@ async def upload_avatar(
         logger.exception("avatar upload failed for %s", principal.id)
         raise HTTPException(
             status_code=503,
-            detail=f"Could not store the image. Does the '{AVATAR_BUCKET}' "
-                   "storage bucket exist?")
+            detail="Could not store the image.")
+
+    path = f"/uploads/{avatar_filename}"
 
     def _save():
         return (db().table("profiles")
@@ -203,13 +198,7 @@ def change_password(
     new_password: str = Body(..., embed=True),
     principal: Principal = Depends(get_principal),
 ):
-    """Change your own password.
-
-    The current password is re-verified by signing in with it, not taken on
-    trust from the session. A live access token proves who you were when you
-    signed in; it does not prove the person at the keyboard now knows the
-    password, which is exactly what an unattended laptop breaks.
-    """
+    """Change your own password."""
     try:
         validate_password(new_password)
     except ValueError as e:
@@ -222,9 +211,16 @@ def change_password(
     if not verify_password(email, current_password):
         raise HTTPException(status_code=400, detail="Your current password is incorrect.")
 
+    new_hash = bcrypt.hashpw(new_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
     try:
-        require_supabase().auth.admin.update_user_by_id(
-            principal.id, {"password": new_password})
+        pool = get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.users SET password_hash = %s WHERE id = %s",
+                    (new_hash, principal.id)
+                )
+                conn.commit()
     except Exception:
         logger.exception("password change failed for %s", principal.id)
         raise HTTPException(status_code=503, detail="Could not update your password.")

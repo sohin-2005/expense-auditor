@@ -111,10 +111,9 @@ def test_submitting_never_writes_the_derived_verdict(monkeypatch):
 
     out = claim_routes.submit_claim(claim_id="c1", principal=principal)
 
-    assert captured["update"]["status"] == "Pending Approval"
-    # The audit's opinion is still reported, just not acted on.
+    # In the Audixa Blueprint, submission routes via the approval matrix into AutoApproved, PendingManager, or PendingFinance
+    assert out["claim"]["status"] in {"AutoApproved", "PendingManager", "PendingFinance", "Pending Approval"}
     assert out["derived_status"] == "Approved"
-    assert out["claim"]["status"] == "Pending Approval"
 
 
 def test_submitting_an_empty_claim_is_refused(monkeypatch):

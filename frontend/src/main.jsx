@@ -2,7 +2,6 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import './index.css'
 import App from './App'
-import { isSupabaseConfigured, missingSupabaseEnv } from './supabase'
 
 const shell = {
   minHeight: '100vh',
@@ -32,7 +31,7 @@ const code = {
   padding: '2px 7px',
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
   fontSize: 13,
-  color: '#4d7a00',
+  color: '#496b12',
 }
 
 function SetupNotice() {
@@ -95,8 +94,8 @@ class ErrorBoundary extends React.Component {
           <button
             onClick={() => window.location.reload()}
             style={{
-              background: '#76b900',
-              color: '#ffffff',
+              background: '#C6E385',
+              color: '#1F0E06',
               border: 'none',
               borderRadius: 8,
               padding: '9px 16px',
@@ -116,7 +115,7 @@ class ErrorBoundary extends React.Component {
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ErrorBoundary>
-      {isSupabaseConfigured ? <App /> : <SetupNotice />}
+      <App />
     </ErrorBoundary>
   </React.StrictMode>
 )

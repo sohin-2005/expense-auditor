@@ -1,8 +1,12 @@
 import { useState, useEffect } from "react"
 import axios from "axios"
-import { FileText, ScanLine, ChartNoAxesColumn, CalendarDays, Receipt } from "lucide-react"
+import {
+  FileText, ScanLine, ChartNoAxesColumn, CalendarDays, Receipt,
+  Sparkles, AlertTriangle, CheckCircle2, ShieldAlert, ArrowRight,
+  Info, X, ChevronRight, Check
+} from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
-import { THEME, primaryBtnStyle } from "../theme/tokens"
+import { THEME, primaryBtnStyle, R, S, money } from "../theme/tokens"
 import { getClaimDisplayName, normalizeStatus } from "../lib/format"
 import { StatusBadge } from "../components/ui"
 import AddExpenseModal from "../pages/AddExpenseModal"
@@ -16,21 +20,52 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
   const [submitting, setSubmitting] = useState(false)
   const [currentClaim, setCurrentClaim] = useState(claim)
 
+  // Smart Submit Pre-check (§4 Step 2)
+  const [precheck, setPrecheck] = useState(null)
+  const [checkingPrecheck, setCheckingPrecheck] = useState(false)
+
+  // Explainability Record Drawer (§6.5)
+  const [auditModalOpen, setAuditModalOpen] = useState(false)
+  const [selectedAuditExp, setSelectedAuditExp] = useState(null)
+  const [auditRecord, setAuditRecord] = useState(null)
+  const [loadingAudit, setLoadingAudit] = useState(false)
+
   const loadExpenses = async () => {
     try {
       const token = await getToken()
-      const r = await axios.get(`${API}/expenses?claim_id=${claim.id}`, { headers: { Authorization: `Bearer ${token}` } })
-      setExpenses(r.data.expenses || [])
-    } catch (e) { console.error(e) }
+      const r = await axios.get(`${API}/expenses?claim_id=${claim.id}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+      const items = r.data.expenses || []
+      setExpenses(items)
+
+      // Run precheck if in Draft mode and has expenses
+      if ((currentClaim.status === "Draft" || currentClaim.status === "Returned") && items.length > 0) {
+        runPrecheck()
+      }
+    } catch (e) {
+      console.error(e)
+    }
     setLoading(false)
+  }
+
+  const runPrecheck = async () => {
+    setCheckingPrecheck(true)
+    try {
+      const token = await getToken()
+      const res = await axios.post(`${API}/claims/${claim.id}/precheck`, {}, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: API_TIMEOUT_MS,
+      })
+      setPrecheck(res.data)
+    } catch (e) {
+      console.warn("Precheck failed:", e)
+    }
+    setCheckingPrecheck(false)
   }
 
   useEffect(() => { loadExpenses() }, [claim.id])
 
-  // Receipts live in object storage behind signed URLs that expire, so the
-  // link is minted per click. The blank tab is opened synchronously, before
-  // the await — opening it afterwards trips popup blockers, which read a
-  // window.open outside the click handler's own task as unsolicited.
   const openReceipt = async (expenseId) => {
     const tab = window.open("", "_blank", "noopener,noreferrer")
     try {
@@ -52,14 +87,29 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
     }
   }
 
+  const openAuditExplain = async (exp) => {
+    setSelectedAuditExp(exp)
+    setAuditModalOpen(true)
+    setLoadingAudit(true)
+    setAuditRecord(null)
+    try {
+      const token = await getToken()
+      const res = await axios.get(`${API}/expenses/${exp.id}/audit`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: API_TIMEOUT_MS,
+      })
+      setAuditRecord(res.data)
+    } catch (e) {
+      console.error("Could not fetch audit record:", e)
+    }
+    setLoadingAudit(false)
+  }
+
   const total = expenses.reduce((s, e) => s + parseFloat(e.amount || 0), 0)
   const pick = (...vals) => vals.find(v => v !== undefined && v !== null && String(v).trim() !== "")
+
   const normalizedExpenses = expenses.map(exp => {
     const normalizedStatus = normalizeStatus(exp.status)
-    // Whether a receipt exists, not where it lives. Receipts now sit in
-    // object storage behind short-lived signed URLs, so the real link is
-    // fetched on click via GET /receipts/{id} rather than built from a
-    // stored path.
     const hasReceipt = Boolean(pick(exp.receipt_url, exp.image_url))
 
     return {
@@ -72,35 +122,35 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       displayPayment: pick(exp.payment_type, "—"),
       displayPurpose: pick(exp.business_purpose, currentClaim.purpose, "—"),
       displayAmount: parseFloat(exp.amount || 0).toFixed(2),
-      auditReason: pick(exp.reason, normalizedStatus === "Approved" ? "Approved by AI auditor after checking the policy rules." : "Potential policy mismatch detected. Please review this item."),
-      policyNote: pick(exp.policy_snippet, normalizedStatus === "Approved" ? "No policy conflict detected." : "This item may not comply with one or more policy rules."),
+      auditReason: pick(exp.reason, normalizedStatus === "Approved" ? "Approved by deterministic rules engine." : "Potential policy exception flagged."),
+      policyNote: pick(exp.policy_snippet, "Evaluated against compiled policy."),
       hasReceipt,
     }
   })
-  const nonCompliant = normalizedExpenses.filter(e => ["Flagged", "Rejected"].includes(e.normalizedStatus))
-  const derivedClaimStatus = (() => {
-    if (!normalizedExpenses.length) return normalizeStatus(currentClaim.status)
-    const statuses = normalizedExpenses.map(e => e.normalizedStatus)
-    if (statuses.some(s => s === "Rejected")) return "Rejected"
-    if (statuses.some(s => s === "Flagged")) return "Flagged"
-    if (statuses.every(s => s === "Approved")) return "Approved"
-    return normalizeStatus(currentClaim.status)
-  })()
 
   const handleAddExpense = (exp) => {
     setExpenses(p => [...p, exp])
     setShowAddExpense(false)
+    runPrecheck()
   }
 
   const handleSubmitClaim = async () => {
     setSubmitting(true)
     try {
       const token = await getToken()
-      const res = await axios.post(`${API}/claims/${claim.id}/submit`, {}, { headers: { Authorization: `Bearer ${token}` } })
+      const res = await axios.post(`${API}/claims/${claim.id}/submit`, {}, {
+        headers: { Authorization: `Bearer ${token}` }
+      })
       setCurrentClaim(res.data.claim)
-    } catch (e) { console.error(e) }
+      setPrecheck(null)
+      loadExpenses()
+    } catch (e) {
+      alert(e.response?.data?.detail || "Submission failed.")
+    }
     setSubmitting(false)
   }
+
+  const isDraft = currentClaim.status === "Draft" || currentClaim.status === "Returned"
 
   return (
     <div style={{ padding: isMobile ? "16px 14px" : "28px 32px", maxWidth: 1100, margin: "0 auto" }}>
@@ -123,71 +173,141 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       </div>
 
       {/* Header */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 24 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 20 }}>
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
             <h1 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: THEME.textPrimary }}>{getClaimDisplayName(currentClaim)}</h1>
-            <StatusBadge status={derivedClaimStatus} />
+            <StatusBadge status={currentClaim.status} />
+            {currentClaim.current_lane && (
+              <span style={{
+                fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: R.pill,
+                background: currentClaim.current_lane === "auto" ? "#ecfdf5" : (currentClaim.current_lane === "finance" ? "#fef2f2" : "#fffbeb"),
+                color: currentClaim.current_lane === "auto" ? "#065f46" : (currentClaim.current_lane === "finance" ? "#991b1b" : "#92400e"),
+                border: `1px solid ${currentClaim.current_lane === "auto" ? "#a7f3d0" : (currentClaim.current_lane === "finance" ? "#fecaca" : "#fde68a")}`
+              }}>
+                {currentClaim.current_lane.toUpperCase()} LANE
+              </span>
+            )}
           </div>
           <div style={{ fontSize: 13, color: THEME.textSecond }}>
             {currentClaim.entity} {currentClaim.department ? `· ${currentClaim.department}` : ""}
             {currentClaim.cost_center ? ` · ${currentClaim.cost_center}` : ""}
           </div>
         </div>
-        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-          {/* Add Expense dropdown */}
-          <div style={{ position: "relative" }}>
-            <button
-              onClick={() => setShowDropdown(p => !p)}
-              style={{ padding: "9px 16px", background: THEME.surface, border: `1px solid ${THEME.border}`, borderRadius: 8, fontSize: 13, cursor: "pointer", color: THEME.textPrimary, fontWeight: 500, display: "flex", alignItems: "center", gap: 6, transition: "all 0.2s ease" }}
-            >
-              + Add Expense ▾
-            </button>
-            {showDropdown && (
-              <div style={{
-                position: "absolute", top: "calc(100% + 4px)", right: 0, background: THEME.surface,
-                border: `1px solid ${THEME.border}`, borderRadius: 8, boxShadow: "0 8px 24px rgba(17,24,39,0.08)",
-                width: 200, zIndex: 100, overflow: "hidden"
-              }}>
-                {[
-                  [ScanLine, "Scan Receipt", "scan"],
-                  [FileText, "Manual Entry", "manual"],
-                  [Receipt, "Available Expenses", "available"]
-                ].map(([MenuIcon, label, mode]) => (
-                  <button key={mode} onClick={() => { setAddExpenseMode(mode); setShowAddExpense(true); setShowDropdown(false) }}
-                    style={{ width: "100%", padding: "10px 14px", background: "none", border: "none", textAlign: "left", cursor: "pointer", fontSize: 13, display: "flex", alignItems: "center", gap: 8, borderBottom: `1px solid ${THEME.border}`, color: THEME.textPrimary }}
-                    onMouseEnter={e => e.currentTarget.style.background = THEME.surfaceAlt}
-                    onMouseLeave={e => e.currentTarget.style.background = "none"}
-                  >
-                    <MenuIcon size={14} strokeWidth={1.8} color={THEME.textSecond} />{label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
 
-          {currentClaim.status === "Draft" && (
-            <button onClick={handleSubmitClaim} disabled={submitting || expenses.length === 0}
+        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+          {isDraft && (
+            <div style={{ position: "relative" }}>
+              <button
+                onClick={() => setShowDropdown(p => !p)}
+                style={{
+                  padding: "9px 16px", background: THEME.surface, border: `1px solid ${THEME.border}`,
+                  borderRadius: 8, fontSize: 13, cursor: "pointer", color: THEME.textPrimary,
+                  fontWeight: 500, display: "flex", alignItems: "center", gap: 6
+                }}
+              >
+                + Add Expense ▾
+              </button>
+              {showDropdown && (
+                <div style={{
+                  position: "absolute", top: "calc(100% + 4px)", right: 0, background: THEME.surface,
+                  border: `1px solid ${THEME.border}`, borderRadius: 8, boxShadow: "0 8px 24px rgba(17,24,39,0.08)",
+                  width: 200, zIndex: 100, overflow: "hidden"
+                }}>
+                  {[
+                    [ScanLine, "Scan Receipt", "scan"],
+                    [FileText, "Manual Entry", "manual"],
+                    [Receipt, "Available Expenses", "available"]
+                  ].map(([MenuIcon, label, mode]) => (
+                    <button key={mode} onClick={() => { setAddExpenseMode(mode); setShowAddExpense(true); setShowDropdown(false) }}
+                      style={{ width: "100%", padding: "10px 14px", background: "none", border: "none", textAlign: "left", cursor: "pointer", fontSize: 13, display: "flex", alignItems: "center", gap: 8, borderBottom: `1px solid ${THEME.border}`, color: THEME.textPrimary }}
+                      onMouseEnter={e => e.currentTarget.style.background = THEME.surfaceAlt}
+                      onMouseLeave={e => e.currentTarget.style.background = "none"}
+                    >
+                      <MenuIcon size={14} strokeWidth={1.8} color={THEME.textSecond} />{label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {isDraft && (
+            <button
+              onClick={handleSubmitClaim}
+              disabled={submitting || expenses.length === 0 || (precheck && !precheck.can_submit)}
               style={{
                 padding: "9px 18px",
-                ...primaryBtnStyle(submitting || expenses.length === 0),
-                color: expenses.length === 0 ? THEME.textMuted : "#000",
+                ...primaryBtnStyle(submitting || expenses.length === 0 || (precheck && !precheck.can_submit)),
+                color: (expenses.length === 0 || (precheck && !precheck.can_submit)) ? THEME.textMuted : "#000",
                 border: "none", borderRadius: 8, fontSize: 13, fontWeight: 600,
-                cursor: expenses.length === 0 ? "not-allowed" : "pointer"
+                cursor: (expenses.length === 0 || (precheck && !precheck.can_submit)) ? "not-allowed" : "pointer"
               }}
             >
-              {submitting ? "Submitting..." : "Submit Claim"}
+              {submitting ? "Submitting…" : "Submit Claim"}
             </button>
           )}
         </div>
       </div>
+
+      {/* Smart Pre-Submit Audit Banner (§4 Step 2) */}
+      {isDraft && precheck && (
+        <div style={{
+          background: precheck.is_auto_approvable ? "#ecfdf5" : (precheck.can_submit ? "#fffbeb" : "#fef2f2"),
+          border: `1px solid ${precheck.is_auto_approvable ? "#a7f3d0" : (precheck.can_submit ? "#fde68a" : "#fecaca")}`,
+          borderRadius: 10, padding: "14px 18px", marginBottom: 20
+        }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {precheck.is_auto_approvable ? (
+                <CheckCircle2 size={18} color="#065f46" />
+              ) : (
+                <AlertTriangle size={18} color={precheck.can_submit ? "#92400e" : "#991b1b"} />
+              )}
+              <span style={{ fontSize: 13, fontWeight: 700, color: precheck.is_auto_approvable ? "#065f46" : (precheck.can_submit ? "#92400e" : "#991b1b") }}>
+                Pre-Submit Check: {precheck.is_auto_approvable ? "Fast Lane · Touchless Auto-Approval Predicted" : `Routed to ${precheck.predicted_lane.toUpperCase()} Review`}
+              </span>
+            </div>
+            <span style={{ fontSize: 12, fontWeight: 600, color: THEME.textSecond }}>
+              Total: ₹{precheck.total_inr?.toLocaleString()} · Risk: {precheck.risk_band} ({precheck.max_risk_score}/100)
+            </span>
+          </div>
+
+          {precheck.warnings?.length > 0 && (
+            <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+              {precheck.warnings.map((w, idx) => (
+                <div key={idx} style={{ fontSize: 12, color: "#78350f", display: "flex", alignItems: "center", gap: 6 }}>
+                  <span>⚠️</span>
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {precheck.fix_its?.length > 0 && (
+            <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: THEME.textPrimary, textTransform: "uppercase" }}>
+                Suggested Fixes:
+              </span>
+              {precheck.fix_its.map((fix, idx) => (
+                <span key={idx} style={{
+                  fontSize: 11, fontWeight: 600, padding: "3px 8px", borderRadius: R.pill,
+                  background: THEME.surface, border: `1px solid ${THEME.border}`, color: THEME.textPrimary
+                }}>
+                  💡 {fix}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Summary boxes */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 24 }}>
         {[
           { label: "Total Amount", value: `${currentClaim.currency || "USD"} ${total.toFixed(2)}`, Icon: ChartNoAxesColumn },
           { label: "Expenses", value: `${expenses.length} item${expenses.length !== 1 ? "s" : ""}`, Icon: Receipt },
-          { label: "Submitted", value: currentClaim.created_at?.split("T")[0] || "—", Icon: CalendarDays },
+          { label: "Status", value: currentClaim.status || "Draft", Icon: CalendarDays },
         ].map(s => (
           <div key={s.label} style={{ background: "linear-gradient(135deg, #ffffff 0%, #f6f7f9 100%)", borderRadius: 10, padding: "16px 18px", boxShadow: "0 1px 3px rgba(17,24,39,0.06)", border: `1px solid ${THEME.border}`, display: "flex", alignItems: "center", gap: 12 }}>
             <s.Icon size={20} strokeWidth={1.6} color={THEME.accent} />
@@ -199,39 +319,13 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
         ))}
       </div>
 
-      {/* AI Audit Summary */}
-      <div style={{ marginBottom: 16, background: "linear-gradient(135deg, #ffffff 0%, #f6f7f9 100%)", borderRadius: 10, border: `1px solid ${THEME.border}`, boxShadow: "0 1px 3px rgba(17,24,39,0.06)", overflow: "hidden" }}>
-        <div style={{ padding: "12px 16px", borderBottom: `1px solid ${THEME.border}`, background: THEME.surfaceAlt }}>
-          <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary }}>AI Compliance Summary</div>
-        </div>
-        <div style={{ padding: "12px 16px" }}>
-          {nonCompliant.length === 0 ? (
-            <div style={{ fontSize: 13, color: "#065f46", background: "#ecfdf5", border: "1px solid #a7f3d0", padding: "10px 12px", borderRadius: 8 }}>
-              All expense items in this claim comply with your uploaded company policy.
-            </div>
-          ) : (
-            <div style={{ display: "grid", gap: 8 }}>
-              {nonCompliant.map(exp => (
-                <div key={`issue-${exp.id}`} style={{ border: "1px solid #fde68a", background: "#fffbeb", borderRadius: 8, padding: "10px 12px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                    <div style={{ fontSize: 13, fontWeight: 600, color: "#78350f" }}>{exp.displayType} • {exp.displayVendor}</div>
-                    <StatusBadge status={exp.normalizedStatus} />
-                  </div>
-                  <div style={{ fontSize: 12, color: "#78350f", marginBottom: 4 }}><strong>Why:</strong> {exp.auditReason}</div>
-                  <div style={{ fontSize: 12, color: "#92400e" }}><strong>Policy:</strong> {exp.policyNote}</div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
       {/* Expenses table */}
       <div style={{ background: "linear-gradient(135deg, #ffffff 0%, #f6f7f9 100%)", borderRadius: 12, boxShadow: "0 1px 3px rgba(17,24,39,0.06)", border: `1px solid ${THEME.border}`, overflow: "hidden" }}>
         <div style={{ padding: "14px 20px", borderBottom: `1px solid ${THEME.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div style={{ fontSize: 14, fontWeight: 700, color: THEME.textPrimary }}>Expense Items</div>
           <div style={{ fontSize: 13, fontWeight: 600, color: THEME.blue }}>{currentClaim.currency || "USD"} {total.toFixed(2)} total</div>
         </div>
+
         {loading ? (
           <div style={{ padding: 32, textAlign: "center", color: "#6b7280" }}>Loading expenses...</div>
         ) : normalizedExpenses.length === 0 ? (
@@ -244,97 +338,199 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
               ...primaryBtnStyle(false)
             }}>+ Add Expense</button>
           </div>
-        ) : isMobile ? (
-          <div style={{ padding: 10 }}>
-            {claims.map(c => (
-              <div key={c.id} style={{ border: `1px solid ${THEME.border}`, borderRadius: 10, padding: 12, marginBottom: 10, background: THEME.surfaceAlt }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: THEME.textPrimary, marginBottom: 5 }}>{c.report_name}</div>
-                <div style={{ fontSize: 12, color: THEME.textSecond, marginBottom: 3 }}>Entity: {c.entity || "—"}</div>
-                <div style={{ fontSize: 12, color: THEME.textSecond, marginBottom: 8 }}>Amount: {c.currency || "USD"} {parseFloat(c.total_amount || 0).toFixed(2)}</div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                  <StatusBadge status={c.status} />
-                  <button
-                    onClick={() => { setCurrent(c); setPage("claimDetail") }}
-                    style={{ padding: "6px 12px", background: THEME.blueDim, border: `1px solid ${THEME.border}`, color: THEME.blue, borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 700 }}
-                  >
-                    Open →
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead>
               <tr style={{ background: THEME.surfaceAlt }}>
-                {["Type", "Date", "Vendor", "City", "Payment", "Purpose", "Amount", "Audit", "Receipt"].map(h => (
+                {["Type", "Date", "Vendor", "City", "Amount", "Status", "Audit & Evidence"].map(h => (
                   <th key={h} style={{ padding: "9px 14px", textAlign: "left", fontSize: 11, fontWeight: 600, color: THEME.textSecond, borderBottom: `1px solid ${THEME.border}` }}>{h}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {normalizedExpenses.map(exp => ([
-                <tr key={exp.id} style={{ borderBottom: `1px solid ${THEME.border}` }}
-                  onMouseEnter={e => e.currentTarget.style.background = THEME.surfaceAlt}
-                  onMouseLeave={e => e.currentTarget.style.background = "transparent"}
-                >
-                  <td style={{ padding: "10px 14px", fontSize: 13, fontWeight: 500, color: THEME.textPrimary }}>{exp.displayType}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 13, color: THEME.textSecond }}>{exp.displayDate}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 13, color: THEME.textPrimary }}>{exp.displayVendor}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 13, color: THEME.textSecond }}>{exp.displayCity}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 12, color: THEME.textSecond }}>{exp.displayPayment}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 12, color: THEME.textSecond, maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{exp.displayPurpose}</td>
-                  <td style={{ padding: "10px 14px", fontSize: 13, fontWeight: 600 }}>{exp.currency || currentClaim.currency || "USD"} {exp.displayAmount}</td>
-                  <td style={{ padding: "10px 14px" }}><StatusBadge status={exp.normalizedStatus} /></td>
-                  <td style={{ padding: "10px 14px" }}>
-                    {exp.hasReceipt ? (
-                      <button
-                        onClick={() => openReceipt(exp.id)}
-                        style={{
-                          fontSize: 11, fontFamily: "inherit", color: THEME.blue,
-                          background: "none", border: "none", padding: 0,
-                          cursor: "pointer", textDecoration: "underline"
-                        }}>View receipt</button>
-                    ) : <span style={{ fontSize: 11, color: THEME.textMuted }}>None</span>}
+              {normalizedExpenses.map(exp => (
+                <tr key={exp.id} style={{ borderBottom: `1px solid ${THEME.border}` }}>
+                  <td style={{ padding: "12px 14px", fontSize: 13, fontWeight: 500, color: THEME.textPrimary }}>
+                    {exp.displayType}
+                    <div style={{ fontSize: 11, color: THEME.textMuted }}>{exp.displayPurpose}</div>
                   </td>
-                </tr>,
-                <tr key={`audit-${exp.id}`} style={{ background: "rgba(17,24,39,0.02)", borderBottom: `1px solid ${THEME.border}` }}>
-                  <td colSpan={9} style={{ padding: "10px 14px" }}>
-                    <div style={{ fontSize: 12, color: THEME.textPrimary, marginBottom: 3 }}><strong>Why {exp.normalizedStatus === "Approved" ? "approved" : "flagged"}:</strong> {exp.auditReason}</div>
-                    <div style={{ fontSize: 12, color: THEME.textSecond }}><strong>Policy check:</strong> {exp.policyNote}</div>
-                    {/* Provenance. A verified citation means the quote above
-                        was copied out of the policy at the version in force,
-                        not written by the model — which is the difference
-                        between an explanation and a plausible-sounding one. */}
-                    {exp.citation_verified === true && exp.policy_section && (
-                      <div style={{ fontSize: 11, color: THEME.accent, marginTop: 4, fontWeight: 600 }}>
-                        Cited from {exp.policy_section}
-                      </div>
-                    )}
-                    {exp.citation_verified === false && (
-                      <div style={{ fontSize: 11, color: THEME.amber, marginTop: 4, fontWeight: 600 }}>
-                        Unverified citation — held for review
-                      </div>
-                    )}
+                  <td style={{ padding: "12px 14px", fontSize: 13, color: THEME.textSecond }}>{exp.displayDate}</td>
+                  <td style={{ padding: "12px 14px", fontSize: 13, color: THEME.textPrimary }}>{exp.displayVendor}</td>
+                  <td style={{ padding: "12px 14px", fontSize: 13, color: THEME.textSecond }}>{exp.displayCity}</td>
+                  <td style={{ padding: "12px 14px", fontSize: 13, fontWeight: 600 }}>
+                    {exp.currency || currentClaim.currency || "USD"} {exp.displayAmount}
+                  </td>
+                  <td style={{ padding: "12px 14px" }}>
+                    <StatusBadge status={exp.normalizedStatus} />
+                  </td>
+                  <td style={{ padding: "12px 14px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <button
+                        onClick={() => openAuditExplain(exp)}
+                        style={{
+                          display: "inline-flex", alignItems: "center", gap: 4,
+                          background: THEME.surface, border: `1px solid ${THEME.border}`,
+                          borderRadius: 6, padding: "4px 8px", fontSize: 11, fontWeight: 600,
+                          cursor: "pointer", color: THEME.accent
+                        }}
+                      >
+                        <Sparkles size={12} /> Explain Audit
+                      </button>
+
+                      {exp.hasReceipt ? (
+                        <button
+                          onClick={() => openReceipt(exp.id)}
+                          style={{
+                            fontSize: 11, color: THEME.blue, background: "none", border: "none",
+                            padding: 0, cursor: "pointer", textDecoration: "underline"
+                          }}
+                        >
+                          Receipt
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: 11, color: THEME.textMuted }}>No receipt</span>
+                      )}
+                    </div>
                   </td>
                 </tr>
-              ]))}
+              ))}
             </tbody>
           </table>
         )}
       </div>
 
-      {/* Purpose / Notes */}
-      {currentClaim.purpose && (
-        <div style={{ marginTop: 16, background: "linear-gradient(135deg, #ffffff 0%, #f6f7f9 100%)", borderRadius: 10, padding: "14px 18px", boxShadow: "0 1px 3px rgba(17,24,39,0.06)", border: `1px solid ${THEME.border}` }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: THEME.textMuted, marginBottom: 4 }}>BUSINESS PURPOSE</div>
-          <div style={{ fontSize: 13, color: THEME.textSecond }}>{currentClaim.purpose}</div>
+      {/* Explainability Audit Modal (§6.5) */}
+      {auditModalOpen && (
+        <div style={{
+          position: "fixed", inset: 0, background: "rgba(31, 14, 6, 0.45)",
+          backdropFilter: "blur(4px)", zIndex: 1200, display: "flex",
+          alignItems: "center", justifyContent: "center", padding: 20
+        }}>
+          <div style={{
+            background: THEME.surface, borderRadius: R.md, width: "100%", maxWidth: 640,
+            border: `1px solid ${THEME.border}`, padding: 24, boxShadow: "0 16px 40px rgba(0,0,0,0.18)",
+            maxHeight: "85vh", overflowY: "auto"
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Sparkles size={18} color={THEME.accent} />
+                <h3 style={{ margin: 0, fontSize: 18, color: THEME.textPrimary, fontWeight: 700 }}>
+                  Audit Explainability Record
+                </h3>
+              </div>
+              <button onClick={() => setAuditModalOpen(false)} style={{ background: "none", border: "none", cursor: "pointer", color: THEME.textMuted }}>
+                <X size={18} />
+              </button>
+            </div>
+
+            {loadingAudit ? (
+              <div style={{ padding: 32, textAlign: "center", color: THEME.textSecond }}>
+                Loading explainability details…
+              </div>
+            ) : !auditRecord ? (
+              <div style={{ padding: 24, textAlign: "center", color: THEME.textMuted }}>
+                No explainability record available for this expense yet.
+              </div>
+            ) : (
+              <div>
+                {/* Risk Banner */}
+                <div style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center",
+                  background: auditRecord.risk_band === "Low" ? "#ecfdf5" : (auditRecord.risk_band === "Medium" ? "#fffbeb" : "#fef2f2"),
+                  border: `1px solid ${auditRecord.risk_band === "Low" ? "#a7f3d0" : (auditRecord.risk_band === "Medium" ? "#fde68a" : "#fecaca")}`,
+                  borderRadius: R.sm, padding: "12px 16px", marginBottom: 16
+                }}>
+                  <div>
+                    <div style={{ fontSize: 11, textTransform: "uppercase", fontWeight: 700, color: THEME.textSecond }}>
+                      Risk Score Breakdown
+                    </div>
+                    <div style={{ fontSize: 18, fontWeight: 700, color: THEME.textPrimary }}>
+                      {auditRecord.risk_score} / 100 ({auditRecord.risk_band} Risk)
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div style={{ fontSize: 11, color: THEME.textMuted }}>Policy Version</div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>v{auditRecord.policy_version || 1} (Compiled)</div>
+                  </div>
+                </div>
+
+                {/* Compiled Rules Evaluated */}
+                <div style={{ marginBottom: 16 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8 }}>
+                    Compiled Rules Evaluated ({auditRecord.rules_evaluated?.length || 0})
+                  </div>
+                  <div style={{ display: "grid", gap: 6 }}>
+                    {auditRecord.rules_evaluated?.map((rule, idx) => (
+                      <div key={idx} style={{
+                        background: rule.passed ? "#f8fafc" : "#fffbeb",
+                        border: `1px solid ${rule.passed ? THEME.border : "#fde68a"}`,
+                        borderRadius: R.sm, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center"
+                      }}>
+                        <div>
+                          <div style={{ fontSize: 12, fontWeight: 600, color: THEME.textPrimary }}>
+                            {rule.rule_key || rule.rule_id || `Rule #${idx + 1}`}
+                          </div>
+                          <div style={{ fontSize: 11, color: THEME.textSecond }}>
+                            {rule.detail || rule.reason || (rule.passed ? "Passed policy validation." : "Policy constraint exceeded.")}
+                          </div>
+                        </div>
+                        <span style={{
+                          fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: R.pill,
+                          background: rule.passed ? "#ecfdf5" : "#fef2f2",
+                          color: rule.passed ? "#065f46" : "#991b1b"
+                        }}>
+                          {rule.passed ? "PASS" : "FLAG"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Fraud & Anomaly Signals */}
+                {auditRecord.signals?.length > 0 && (
+                  <div style={{ marginBottom: 16 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8 }}>
+                      Fraud & Anomaly Signals
+                    </div>
+                    <div style={{ display: "grid", gap: 6 }}>
+                      {auditRecord.signals.map((sig, idx) => (
+                        <div key={idx} style={{
+                          fontSize: 12, padding: "8px 12px", background: "#f8fafc",
+                          borderRadius: R.sm, border: `1px solid ${THEME.border}`,
+                          display: "flex", justifyContent: "space-between"
+                        }}>
+                          <span>{sig.name || sig.description}</span>
+                          <span style={{ fontWeight: 600, color: sig.points > 0 ? THEME.amber : THEME.green }}>
+                            +{sig.points} pts
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* India GST & Tax Invoice Compliance */}
+                {auditRecord.gst && (
+                  <div style={{
+                    background: "#f0fdf4", border: "1px solid #bbf7d0",
+                    borderRadius: R.sm, padding: "12px 14px"
+                  }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "#166534", marginBottom: 4 }}>
+                      🇮🇳 India GST & Input Tax Credit (ITC)
+                    </div>
+                    <div style={{ fontSize: 12, color: "#15803d" }}>
+                      Supplier GSTIN: <strong>{auditRecord.gst.supplier_gstin || "—"}</strong> ·
+                      ITC Status: <strong>{auditRecord.gst.itc_eligible ? "Eligible for Tax Credit" : "Not eligible / Incomplete"}</strong>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>
   )
 }
-
-// ─── Pre-Trip Planner Page ───────────────────────────────────────────────────
 
 export default ClaimDetail

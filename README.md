@@ -363,8 +363,8 @@ Without a policy uploaded, audits still run but have nothing to enforce against.
 | `GROQ_API_KEY` | no | — | Fallback for **text** tasks only. Strongly recommended. |
 | `FRONTEND_ORIGINS` | prod | — | Comma-separated extra CORS origins. `localhost:5173` and `https://*.vercel.app` are always allowed. |
 | `EXPENSE_AUDIT_FAST_MODE` | no | `1` | Smaller policy context (12 KB vs 18 KB) and fewer PDF pages (8 vs 20). |
-| `GEMINI_TEXT_MODEL` | no | `gemini-3.5-flash` | Text model. |
-| `GEMINI_VISION_MODEL` | no | `gemini-3.5-flash` | Vision model. |
+| `GEMINI_TEXT_MODEL` | no | `gemini-2.5-flash` | Text model. |
+| `GEMINI_VISION_MODEL` | no | `gemini-2.5-flash` | Vision model. |
 | `GROQ_TEXT_MODEL` | no | `qwen/qwen3.8-27b` | Groq text model. |
 | `AI_PRIMARY_PROVIDER` | no | `gemini` | Set to `groq` to reverse the text chain order. |
 | `AI_TIMEOUT_SECONDS` | no | `45.0` | Per-request AI timeout. Vision measures at 10–12 s with 29 s outliers. |

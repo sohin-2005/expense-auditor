@@ -1,6 +1,22 @@
+@font-face {
+  font-family: 'Maggle';
+  src: url('/fonts/Maggle-Regular.otf') format('opentype'),
+       url('/fonts/Maggle-Regular.ttf') format('truetype');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
-  --font-heading: 'Playfair Display', serif;
-  --font-body: 'Inter', sans-serif;
+  --font-logo: 'Maggle', 'Google Sans', sans-serif;
+  --font-heading: 'Google Sans', 'Google Sans Display', 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-body: 'Google Sans Text', 'Google Sans', 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 html,
@@ -10,7 +26,11 @@ body,
   min-height: 100%;
   margin: 0;
   padding: 0;
-  background: #0d0d10;
+  background: #ffffff;
+  color: #1F0E06;
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 body,
@@ -25,6 +45,8 @@ td,
 th,
 li {
   font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 h1,
@@ -36,4 +58,7 @@ h6,
 .page-title,
 .section-title {
   font-family: var(--font-heading);
+  letter-spacing: -0.028em;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }

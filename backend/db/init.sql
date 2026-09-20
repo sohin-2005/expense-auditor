@@ -1,0 +1,371 @@
+-- ═══════════════════════════════════════════════════════════════════
+-- Audixa — Self-Hosted PostgreSQL Database Schema
+-- Consolidated schema with pgvector, users, profiles, claims, expenses,
+-- analytics_summary, and match_policy_chunks.
+-- ═══════════════════════════════════════════════════════════════════
+
+create extension if not exists vector;
+create extension if not exists "uuid-ossp";
+create extension if not exists pgcrypto;
+
+-- ── users (Standalone Auth) ───────────────────────────────────────
+create table if not exists public.users (
+  id            uuid primary key default gen_random_uuid(),
+  email         text unique not null,
+  password_hash text not null,
+  created_at    timestamptz not null default now()
+);
+
+-- ── profiles ──────────────────────────────────────────────────────
+create table if not exists public.profiles (
+  id                   uuid primary key references public.users(id) on delete cascade,
+  full_name            text,
+  role                 text not null default 'employee',
+  company_id           text not null default 'default',
+  phone                text,
+  job_title            text,
+  company_name         text,
+  avatar_path          text,
+  security_question    text,
+  security_answer_hash text,
+  security_set_at      timestamptz,
+  created_at           timestamptz not null default now(),
+  updated_at           timestamptz not null default now()
+);
+
+-- ── policies ──────────────────────────────────────────────────────
+create table if not exists public.policies (
+  company_id  text primary key,
+  policy_text text,
+  file_name   text,
+  uploaded_at timestamptz default now(),
+  version     int not null default 1
+);
+
+-- ── policy chunks (RAG) ───────────────────────────────────────────
+create table if not exists public.policy_chunks (
+  id             bigserial primary key,
+  company_id     text    not null,
+  policy_version int     not null,
+  section_path   text,
+  chunk_index    int     not null,
+  content        text    not null,
+  token_estimate int,
+  embedding      vector(768),
+  tsv            tsvector generated always as (to_tsvector('english', content)) stored,
+  created_at     timestamptz not null default now(),
+  unique (company_id, policy_version, chunk_index)
+);
+
+create index if not exists idx_policy_chunks_embedding
+  on public.policy_chunks using hnsw (embedding vector_cosine_ops);
+create index if not exists idx_policy_chunks_tsv
+  on public.policy_chunks using gin (tsv);
+create index if not exists idx_policy_chunks_scope
+  on public.policy_chunks (company_id, policy_version);
+
+-- ── fx_rates ──────────────────────────────────────────────────────
+create table if not exists public.fx_rates (
+  base_currency text not null,
+  currency      text not null,
+  rate_date     date not null,
+  rate_to_base  numeric(18, 6) not null check (rate_to_base > 0),
+  source        text not null default 'manual',
+  created_at    timestamptz not null default now(),
+  primary key (base_currency, currency, rate_date)
+);
+
+create index if not exists idx_fx_rates_lookup
+  on public.fx_rates(base_currency, currency, rate_date desc);
+
+-- ── claims ────────────────────────────────────────────────────────
+create table if not exists public.claims (
+  id                      uuid primary key default gen_random_uuid(),
+  employee_id             uuid not null references public.users(id) on delete cascade,
+  company_id              text not null default 'default',
+  title                   text,
+  report_name             text,
+  entity                  text,
+  employee_name           text,
+  total_amount            numeric default 0,
+  currency                text not null default 'USD',
+  status                  text not null default 'Draft',
+  reimbursement_status    text not null default 'Not started' check (reimbursement_status in ('Not started', 'Scheduled', 'Paid')),
+  reimbursed_at           timestamptz,
+  reimbursement_reference text,
+  submitted_at            timestamptz,
+  overridden_at           timestamptz,
+  override_comment        text,
+  created_at              timestamptz not null default now(),
+  updated_at              timestamptz not null default now()
+);
+
+create index if not exists idx_claims_employee_id on public.claims(employee_id);
+create index if not exists idx_claims_company_id  on public.claims(company_id);
+create index if not exists idx_claims_status      on public.claims(status);
+create index if not exists idx_claims_employee_created
+  on public.claims(employee_id, created_at desc);
+
+-- ── expenses ──────────────────────────────────────────────────────
+create table if not exists public.expenses (
+  id                     uuid primary key default gen_random_uuid(),
+  employee_id            uuid not null references public.users(id) on delete cascade,
+  company_id             text not null default 'default',
+  claim_id               uuid references public.claims(id) on delete set null,
+  amount                 numeric,
+  amount_base            numeric(14, 2),
+  base_currency          text,
+  fx_rate                numeric(18, 6),
+  fx_date                date,
+  fx_rate_used           numeric(18, 6),
+  fx_rate_date           date,
+  currency               text,
+  status                 text not null default 'Draft',
+  employee_name          text,
+  expense_type           text,
+  category               text,
+  business_purpose       text,
+  risk_level             text,
+  reason                 text,
+  policy_snippet         text,
+  policy_chunk_id        bigint,
+  policy_section         text,
+  citation_verified      boolean,
+  vendor_name            text,
+  merchant_name          text,
+  city                   text,
+  payment_type           text,
+  invoice_number         text,
+  gl_code                text,
+  image_url              text,
+  receipt_url            text,
+  duplicate_of           uuid,
+  transaction_date       text,
+  "date"                 text,
+  receipt_missing        boolean not null default false,
+  missing_receipt_reason text,
+  distance               numeric,
+  distance_unit          text,
+  mileage_rate           numeric,
+  cost_center            text,
+  project_code           text,
+  created_at             timestamptz not null default now()
+);
+
+create index if not exists idx_expenses_employee_id  on public.expenses(employee_id);
+create index if not exists idx_expenses_claim_id     on public.expenses(claim_id);
+create index if not exists idx_expenses_company_id   on public.expenses(company_id);
+create index if not exists idx_expenses_employee_created
+  on public.expenses(employee_id, created_at desc);
+create index if not exists idx_expenses_company_created
+  on public.expenses(company_id, created_at desc);
+create index if not exists idx_expenses_dupe_lookup
+  on public.expenses(employee_id, vendor_name, amount);
+create index if not exists idx_expenses_cost_center
+  on public.expenses(company_id, cost_center);
+create index if not exists idx_expenses_policy_chunk
+  on public.expenses(policy_chunk_id);
+
+-- ── mileage_rates ─────────────────────────────────────────────────
+create table if not exists public.mileage_rates (
+  company_id     text    not null,
+  unit           text    not null default 'km',
+  rate           numeric not null check (rate > 0),
+  currency       text    not null,
+  effective_from date not null default current_date,
+  primary key (company_id, unit, effective_from)
+);
+
+-- ── travel_plans ──────────────────────────────────────────────────
+create table if not exists public.travel_plans (
+  id                uuid primary key default gen_random_uuid(),
+  employee_id       uuid not null references public.users(id) on delete cascade,
+  company_id        text not null default 'default',
+  destination       text not null,
+  start_date        date not null,
+  end_date          date not null,
+  business_purpose  text not null,
+  activities        jsonb not null default '[]'::jsonb,
+  expensive_choices jsonb not null default '[]'::jsonb,
+  ai_plan           jsonb not null,
+  compliance_score  integer not null default 0,
+  created_at        timestamptz not null default now()
+);
+
+create index if not exists idx_travel_plans_employee_id on public.travel_plans(employee_id);
+create index if not exists idx_travel_plans_created_at on public.travel_plans(created_at desc);
+
+-- ── password_reset_attempts ───────────────────────────────────────
+create table if not exists public.password_reset_attempts (
+  id           bigserial primary key,
+  user_id      uuid not null references public.users(id) on delete cascade,
+  succeeded    boolean not null default false,
+  attempted_at timestamptz not null default now()
+);
+
+create index if not exists idx_reset_attempts_user
+  on public.password_reset_attempts(user_id, attempted_at desc);
+
+-- ── functions: match_policy_chunks ────────────────────────────────
+create or replace function public.match_policy_chunks(
+  p_company_id      text,
+  p_version         int,
+  p_query_embedding vector(768),
+  p_query_text      text,
+  p_match_count     int default 8,
+  p_candidates      int default 24
+) returns table (
+  id           bigint,
+  section_path text,
+  chunk_index  int,
+  content      text,
+  score        double precision
+)
+language sql
+stable
+as $$
+with vec as (
+  select c.id,
+         row_number() over (order by c.embedding <=> p_query_embedding) as rank
+    from public.policy_chunks c
+   where c.company_id = p_company_id
+     and c.policy_version = p_version
+     and c.embedding is not null
+     and p_query_embedding is not null
+   order by c.embedding <=> p_query_embedding
+   limit p_candidates
+),
+kw as (
+  select c.id,
+         row_number() over (order by ts_rank_cd(c.tsv, q.query) desc) as rank
+    from public.policy_chunks c,
+         websearch_to_tsquery('english', coalesce(nullif(btrim(p_query_text), ''), 'expense')) as q(query)
+   where c.company_id = p_company_id
+     and c.policy_version = p_version
+     and c.tsv @@ q.query
+   order by ts_rank_cd(c.tsv, q.query) desc
+   limit p_candidates
+)
+select c.id,
+       c.section_path,
+       c.chunk_index,
+       c.content,
+       coalesce(1.0 / (60 + v.rank), 0) + coalesce(1.0 / (60 + k.rank), 0) as score
+  from public.policy_chunks c
+  left join vec v on v.id = c.id
+  left join kw  k on k.id = c.id
+ where v.id is not null or k.id is not null
+ order by score desc, c.chunk_index
+ limit p_match_count;
+$$;
+
+-- ── functions: analytics_summary ──────────────────────────────────
+create or replace function public.analytics_summary(
+  p_company_id  text,
+  p_employee_id uuid default null
+) returns jsonb
+language sql
+stable
+as $$
+with scoped as (
+  select
+    e.*,
+    case
+      when e.status = 'Approved' then 'Approved'
+      when e.status = 'Rejected' then 'Rejected'
+      else 'Flagged'
+    end as bucket,
+    coalesce(
+      nullif(substring(
+        coalesce(e.transaction_date::text, e."date"::text, '')
+        from '^\d{4}-\d{2}'), ''),
+      to_char(e.created_at, 'YYYY-MM')
+    ) as month,
+    initcap(nullif(btrim(coalesce(e.expense_type, e.category, '')), '')) as category_label,
+    nullif(btrim(coalesce(e.vendor_name, e.merchant_name, '')), '')      as vendor_label
+  from public.expenses e
+  where e.company_id = p_company_id
+    and (p_employee_id is null or e.employee_id = p_employee_id)
+),
+totals as (
+  select
+    count(*)                                          as n,
+    coalesce(sum(amount_base), 0)                     as total_base,
+    count(*) filter (where amount_base is null)       as unconverted_n,
+    coalesce(sum(amount) filter (where amount_base is null), 0) as unconverted_original,
+    count(*) filter (where bucket = 'Approved')       as approved_n
+  from scoped
+)
+select jsonb_build_object(
+  'total_expenses',   (select n from totals),
+  'total_amount',     round((select total_base from totals), 2),
+  'compliance_rate',  case when (select n from totals) = 0 then 0
+                      else round(100.0 * (select approved_n from totals)
+                                       / (select n from totals)) end,
+  'unconverted', jsonb_build_object(
+    'count',           (select unconverted_n from totals),
+    'original_amount', round((select unconverted_original from totals), 2),
+    'currencies',      coalesce((
+      select jsonb_agg(distinct upper(btrim(coalesce(currency, 'UNKNOWN'))))
+        from scoped where amount_base is null
+    ), '[]'::jsonb)
+  ),
+  'by_status', (
+    select coalesce(jsonb_object_agg(bucket, n), '{}'::jsonb)
+      from (select bucket, count(*) as n from scoped group by bucket) s
+  ),
+  'status_amounts', (
+    select coalesce(jsonb_object_agg(bucket, amt), '{}'::jsonb)
+      from (select bucket, round(coalesce(sum(amount_base), 0), 2) as amt
+              from scoped group by bucket) s
+  ),
+  'top_categories', coalesce((
+    select jsonb_agg(jsonb_build_object('name', name, 'amount', amt))
+      from (
+        select coalesce(category_label, 'Uncategorized') as name,
+               round(coalesce(sum(amount_base), 0), 2)   as amt
+          from scoped
+         group by 1
+         order by amt desc
+         limit 8
+      ) c
+  ), '[]'::jsonb),
+  'top_vendors', coalesce((
+    select jsonb_agg(jsonb_build_object('name', name, 'amount', amt))
+      from (
+        select coalesce(vendor_label, 'Unknown')       as name,
+               round(coalesce(sum(amount_base), 0), 2) as amt
+          from scoped
+         group by 1
+         order by amt desc
+         limit 8
+      ) v
+  ), '[]'::jsonb),
+  'monthly', coalesce((
+    select jsonb_agg(jsonb_build_object('month', month, 'amount', amt) order by month)
+      from (
+        select month, round(coalesce(sum(amount_base), 0), 2) as amt
+          from scoped
+         where month is not null
+         group by month
+         order by month desc
+         limit 12
+      ) m
+  ), '[]'::jsonb)
+);
+$$;
+
+-- ── default seeds ─────────────────────────────────────────────────
+insert into public.mileage_rates (company_id, unit, rate, currency)
+values ('default', 'km', 0.21, 'USD')
+on conflict (company_id, unit, effective_from) do nothing;
+
+insert into public.fx_rates (base_currency, currency, rate_date, rate_to_base, source)
+values 
+  ('USD', 'USD', current_date, 1.0000, 'seed'),
+  ('USD', 'EUR', current_date, 1.0850, 'seed'),
+  ('USD', 'GBP', current_date, 1.2700, 'seed'),
+  ('USD', 'INR', current_date, 0.0120, 'seed'),
+  ('USD', 'CAD', current_date, 0.7400, 'seed'),
+  ('USD', 'AUD', current_date, 0.6500, 'seed')
+on conflict (base_currency, currency, rate_date) do nothing;

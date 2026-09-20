@@ -20,19 +20,14 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/expense_auditor")
+JWT_SECRET = os.getenv("JWT_SECRET", "audixa-dev-jwt-secret-key-32-chars-long!")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRY_HOURS = int(os.getenv("JWT_EXPIRY_HOURS", "72"))
 
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-# Receipts belong in object storage, not on the container's disk. Render's
-# filesystem is ephemeral: every deploy, restart and spin-down wipes it, so a
-# disk-backed receipt leaves the expense row pointing at a file that no longer
-# exists -- a broken evidence link in an audit tool, where the image IS the
-# evidence. Local disk survives only as a degraded fallback (see
-# store_receipt) and to keep already-uploaded files readable.
-RECEIPT_BUCKET = (os.getenv("SUPABASE_RECEIPT_BUCKET") or "receipts").strip()
 RECEIPT_URL_TTL_SECONDS = 300
 LEGACY_UPLOAD_PREFIX = "/uploads/"
 

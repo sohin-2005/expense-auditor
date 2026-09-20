@@ -4,7 +4,6 @@ from fastapi import APIRouter, Depends, Response
 import ai_provider
 import config
 from deps import Principal, get_principal
-from db import supabase
 
 router = APIRouter()
 
@@ -42,7 +41,7 @@ def apple_touch_icon_precomposed():
 def health():
     return {
         "status": "ok" if not config.BOOT_ERRORS else "degraded",
-        "supabase_configured": supabase is not None,
+        "database_configured": True,
         "ai_providers": ai_provider.describe_providers(),
         "policy_retrieval_mode": config.POLICY_RETRIEVAL_MODE,
         "model_warnings": config.MODEL_WARNINGS,

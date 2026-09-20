@@ -16,7 +16,7 @@ import config
 from config import UPLOAD_DIR
 
 from routers import (admin, admin_overview, admin_people, analytics, auth, claims,
-                     expenses, health, policy, profile, trips)
+                     expenses, health, payouts, policy, profile, trips)
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,12 @@ def _check_ai_model_catalog():
     for warning in config.MODEL_WARNINGS:
         logger.warning("AI model catalog warning: %s", warning)
 
+
+@app.on_event("shutdown")
+def _shutdown():
+    from db import close_pool
+    close_pool()
+
 frontend_origins_env = os.getenv("FRONTEND_ORIGINS", "")
 extra_frontend_origins = [
     o.strip() for o in frontend_origins_env.split(",") if o.strip()
@@ -48,6 +54,8 @@ extra_frontend_origins = [
 default_frontend_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
 ]
 allowed_frontend_origins = list(dict.fromkeys(
     default_frontend_origins + extra_frontend_origins
@@ -77,3 +85,4 @@ app.include_router(admin.router)
 app.include_router(admin_people.router)
 app.include_router(admin_overview.router)
 app.include_router(analytics.router)
+app.include_router(payouts.router)

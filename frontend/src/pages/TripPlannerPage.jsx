@@ -244,11 +244,11 @@ function TripPlannerPage({ profile }) {
               <div style={{ color: THEME.textSecond, fontSize: 13 }}>Generate your policy-linked itinerary plan.</div>
             ) : (
               <div>
-                <div style={{ marginBottom: 14, padding: 12, borderRadius: 10, background: "rgba(118,185,0,0.08)", border: `1px solid ${THEME.border}` }}>
+                <div style={{ marginBottom: 14, padding: 12, borderRadius: 10, background: THEME.accentDim, border: `1px solid ${THEME.border}` }}>
                   <div style={{ fontSize: 12, color: THEME.textSecond, marginBottom: 6 }}>Likelihood of Approval</div>
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <div style={{ flex: 1, height: 8, borderRadius: 999, background: THEME.surfaceAlt, border: `1px solid ${THEME.border}`, overflow: "hidden" }}>
-                      <div style={{ width: `${score}%`, height: "100%", background: "linear-gradient(90deg, #f59e0b 0%, #76b900 100%)" }} />
+                      <div style={{ width: `${score}%`, height: "100%", background: "linear-gradient(90deg, #f59e0b 0%, #C6E385 100%)" }} />
                     </div>
                     <div style={{ fontSize: 13, fontWeight: 700, color: THEME.accent }}>{score}%</div>
                   </div>

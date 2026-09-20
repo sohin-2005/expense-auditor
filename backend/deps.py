@@ -1,9 +1,11 @@
 import hashlib
 import logging
+from dataclasses import dataclass
 
+import jwt
 from fastapi import Depends, HTTPException, Header
 
-from config import _auth_cache
+from config import JWT_ALGORITHM, JWT_SECRET, _auth_cache
 from db import db, require_supabase
 
 logger = logging.getLogger(__name__)
@@ -12,43 +14,39 @@ logger = logging.getLogger(__name__)
 # ───────────────── AUTH ─────────────────
 
 
-def _token_key(token: str) -> str:
-    """Cache key for a bearer token.
+@dataclass
+class AuthUser:
+    id: str
+    email: str
 
-    Hashed, not the token itself: a cache is a dictionary someone may one day
-    dump in a debugger or a heap snapshot, and a raw access token there is a
-    live credential.
-    """
+
+def _token_key(token: str) -> str:
+    """Cache key for a bearer token."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def get_current_user(authorization: str = Header(None)):
-    # Plain `def`, not `async def`: supabase.auth.get_user() is a blocking
-    # HTTP round-trip, and this dependency runs on every authenticated
-    # request. As `async def` it held the event loop for the whole token
-    # check; FastAPI runs a sync dependency in its threadpool instead.
+def get_current_user(authorization: str = Header(None)) -> AuthUser:
+    """Authenticate bearer JWT token issued by self-hosted auth."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing token")
     token = authorization.split(" ")[1]
 
-    # ~600ms of round trip, on every request, for an answer that does not
-    # change for the life of the token. See config.AUTH_CACHE_TTL_SECONDS for
-    # why 30 seconds and what it costs.
     cached = _auth_cache.get(_token_key(token))
     if cached is not None:
         return cached
 
     try:
-        user = require_supabase().auth.get_user(token)
-        _auth_cache.set(_token_key(token), user.user)
-        return user.user
-    except HTTPException:
-        # require_supabase()'s 503 is a server misconfiguration, not a bad
-        # token. Reporting it as 401 sent people to re-login over and over
-        # against a backend that had no database configured at all.
-        raise
-    except Exception:
-        # Bare `except:` here also swallowed KeyboardInterrupt and SystemExit.
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = payload.get("sub") or payload.get("id")
+        email = payload.get("email") or ""
+        if not user_id:
+            raise HTTPException(401, "Invalid token payload")
+        user = AuthUser(id=str(user_id), email=email)
+        _auth_cache.set(_token_key(token), user)
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Token has expired")
+    except (jwt.InvalidTokenError, Exception):
         logger.info("token validation failed", exc_info=True)
         raise HTTPException(401, "Invalid token")
 
@@ -80,7 +78,7 @@ PRIVILEGED_ROLES = frozenset({MANAGER_ROLE, FINANCE_ROLE})
 ADMIN_ROLES = frozenset({ADMIN_ROLE})
 
 # Can change the policy and the exchange rates everything is measured against.
-POLICY_ROLES = frozenset({FINANCE_ROLE})
+POLICY_ROLES = frozenset({FINANCE_ROLE, ADMIN_ROLE})
 
 # Files their own expenses. Oversight roles deliberately do not.
 SUBMITTER_ROLES = frozenset({EMPLOYEE_ROLE, MANAGER_ROLE})

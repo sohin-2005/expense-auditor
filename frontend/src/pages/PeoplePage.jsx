@@ -1,6 +1,6 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import axios from "axios"
-import { Users, ShieldAlert, RefreshCw, ChevronRight } from "lucide-react"
+import { Users, ShieldAlert, RefreshCw, ChevronRight, FileSpreadsheet, Download, Upload, CheckCircle2, X } from "lucide-react"
 import PersonDetail from "./PersonDetail"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money, roleStyle } from "../theme/tokens"
@@ -28,6 +28,11 @@ export default function PeoplePage({ profile }) {
   const [flash, setFlash] = useState("")
   // Which person the slide-over is showing. Null = closed.
   const [openId, setOpenId] = useState(null)
+  const [showUploadModal, setShowUploadModal] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [uploadSuccess, setUploadSuccess] = useState("")
+  const [uploadError, setUploadError] = useState("")
+  const fileInputRef = useRef(null)
 
   const load = async () => {
     setLoading(true); setError("")
@@ -44,6 +49,56 @@ export default function PeoplePage({ profile }) {
   }
 
   useEffect(() => { load() }, [])
+
+  const downloadTemplate = async () => {
+    try {
+      const token = await getToken()
+      const response = await axios.get(`${API}/admin/roster/template`, {
+        headers: { Authorization: `Bearer ${token}` },
+        responseType: "blob",
+        timeout: API_TIMEOUT_MS,
+      })
+      const url = window.URL.createObjectURL(new Blob([response.data]))
+      const link = document.createElement("a")
+      link.href = url
+      link.setAttribute("download", "audixa_employee_roster_template.xlsx")
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+    } catch (e) {
+      setError("Could not download sample template.")
+    }
+  }
+
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setUploading(true); setUploadError(""); setUploadSuccess("")
+    try {
+      const token = await getToken()
+      const formData = new FormData()
+      formData.append("file", file)
+      const res = await axios.post(`${API}/admin/roster/upload`, formData, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "multipart/form-data",
+        },
+        timeout: API_TIMEOUT_MS * 2,
+      })
+      setUploadSuccess(res.data?.message || "Employees imported successfully!")
+      setFlash(res.data?.message || "Roster updated.")
+      await load()
+      setTimeout(() => {
+        setShowUploadModal(false)
+        setUploadSuccess("")
+        if (fileInputRef.current) fileInputRef.current.value = ""
+      }, 1800)
+    } catch (err) {
+      setUploadError(err.response?.data?.detail || "Failed to upload and parse employee spreadsheet.")
+    } finally {
+      setUploading(false)
+    }
+  }
 
   const changeRole = async (userId, role) => {
     setBusy(userId); setFlash(""); setError("")
@@ -67,11 +122,19 @@ export default function PeoplePage({ profile }) {
     <div style={{ padding: `${S.xl}px ${S.xl}px`, maxWidth: 1120, margin: "0 auto" }}>
       <PageHeader
         title="People"
-        subtitle="Everyone in your company, and what each of them is allowed to do. Select a name to see their activity or remove them. Roles are enforced by the server — changing one here changes what that person can actually reach."
+        subtitle="Everyone in your company, and what each of them is allowed to do. Select a name to see their activity or remove them. Upload an Excel roster to auto-approve employees upon registration."
         actions={
-          <Button onClick={load} disabled={loading}>
-            <RefreshCw size={14} strokeWidth={1.9} /> Refresh
-          </Button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Button onClick={downloadTemplate} style={{ background: "#FFFFFF", color: THEME.textPrimary, border: `1px solid ${THEME.border}` }}>
+              <Download size={14} strokeWidth={2} /> Sample Template (.xlsx)
+            </Button>
+            <Button onClick={() => setShowUploadModal(true)} style={{ background: THEME.accent, color: "#FFFFFF" }}>
+              <FileSpreadsheet size={14} strokeWidth={2} /> Upload Roster (.xlsx)
+            </Button>
+            <Button onClick={load} disabled={loading}>
+              <RefreshCw size={14} strokeWidth={1.9} /> Refresh
+            </Button>
+          </div>
         }
       />
 
@@ -178,6 +241,92 @@ export default function PeoplePage({ profile }) {
           onClose={() => setOpenId(null)}
           onChanged={(message) => { setFlash(message); load() }}
         />
+      )}
+
+      {showUploadModal && (
+        <div style={{
+          position: "fixed", inset: 0, zIndex: 1200,
+          background: "rgba(31, 14, 6, 0.5)", backdropFilter: "blur(6px)",
+          display: "flex", alignItems: "center", justifyContent: "center", padding: 20,
+        }}>
+          <div style={{
+            background: "#FFFFFF", borderRadius: 14, maxWidth: 520, width: "100%",
+            border: `1px solid ${THEME.border}`, padding: 28, boxShadow: "0 20px 40px rgba(0,0,0,0.15)",
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ width: 34, height: 34, borderRadius: 8, background: THEME.accentDim, display: "grid", placeItems: "center", color: THEME.accent }}>
+                  <FileSpreadsheet size={18} />
+                </div>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: THEME.creole }}>
+                    Upload Employee Directory (.xlsx)
+                  </h3>
+                  <p style={{ margin: 0, fontSize: 12, color: THEME.textSecond }}>
+                    Employees listed in this file will be automatically approved upon registration.
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => { setShowUploadModal(false); setUploadError(""); setUploadSuccess("") }}
+                style={{ background: "none", border: "none", cursor: "pointer", color: THEME.textMuted }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {uploadError && (
+              <div style={{ background: "#FEF2F2", border: "1px solid #FCA5A5", borderRadius: 8, padding: "10px 12px", color: "#B91C1C", fontSize: 13, marginBottom: 16 }}>
+                {uploadError}
+              </div>
+            )}
+
+            {uploadSuccess && (
+              <div style={{ background: "#F0FDF4", border: "1px solid #BBF7D0", borderRadius: 8, padding: "10px 12px", color: "#166534", fontSize: 13, marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
+                <CheckCircle2 size={16} />
+                <span>{uploadSuccess}</span>
+              </div>
+            )}
+
+            <div style={{
+              background: "#F8FAF9", border: `1px solid ${THEME.border}`, borderRadius: 10,
+              padding: "24px 16px", textAlign: "center", marginBottom: 20, cursor: "pointer",
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                style={{ display: "none" }}
+                onChange={handleFileUpload}
+              />
+              <Upload size={28} color={THEME.accent} style={{ margin: "0 auto 8px" }} />
+              <div style={{ fontSize: 14, fontWeight: 600, color: THEME.creole, marginBottom: 4 }}>
+                {uploading ? "Parsing & Importing..." : "Click to select or drop .xlsx spreadsheet"}
+              </div>
+              <div style={{ fontSize: 12, color: THEME.textMuted }}>
+                Columns: Employee ID, Full Name, Email, Role, Department, Temp Password
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <button
+                type="button"
+                onClick={downloadTemplate}
+                style={{
+                  background: "transparent", border: "none", color: THEME.accent,
+                  fontSize: 12.5, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 6,
+                }}
+              >
+                <Download size={14} /> Download Sample Template
+              </button>
+              <Button onClick={() => setShowUploadModal(false)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
 
       <div style={{ marginTop: S.lg }}>

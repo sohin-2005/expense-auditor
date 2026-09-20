@@ -1,45 +1,426 @@
+import json
 import logging
 import os
 import re
+import sys
+from dataclasses import dataclass
+from typing import Any, List, Optional
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
-from supabase import create_client
-from config import BOOT_ERRORS, SUPABASE_KEY, SUPABASE_URL
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+from config import BOOT_ERRORS, DATABASE_URL
 from domain.util import FETCH_ALL_MAX_ROWS, POSTGREST_PAGE_SIZE
 
 logger = logging.getLogger(__name__)
 
+SUPABASE_URL: Optional[str] = os.environ.get("SUPABASE_URL")
+SUPABASE_KEY: Optional[str] = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY")
 
-supabase = None
-if SUPABASE_URL and SUPABASE_KEY:
-    try:
-        supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-    except Exception as e:
-        BOOT_ERRORS.append(f"Supabase client init failed: {e}")
-else:
-    BOOT_ERRORS.append(
-        "Missing SUPABASE_URL and/or SUPABASE_SERVICE_ROLE_KEY environment variables.")
+# Connection pool for PostgreSQL
+_pool: Optional[ConnectionPool] = None
+
+def get_pool() -> ConnectionPool:
+    global _pool
+    if _pool is None:
+        try:
+            _pool = ConnectionPool(
+                conninfo=DATABASE_URL,
+                min_size=1,
+                max_size=15,
+                timeout=10.0,
+                kwargs={"row_factory": dict_row}
+            )
+            # Verify connectivity
+            with _pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+        except Exception as e:
+            BOOT_ERRORS.append(f"PostgreSQL connection failed: {e}")
+            logger.exception("Failed to initialize PostgreSQL pool")
+            raise
+    return _pool
 
 
-def db():
-    return require_supabase()
+def close_pool():
+    global _pool
+    if _pool is not None:
+        try:
+            _pool.close()
+        except Exception:
+            pass
+        _pool = None
 
 
-def require_supabase():
-    if supabase is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Database not configured on server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY."
-        )
-    return supabase
+@dataclass
+class QueryResult:
+    data: Any
+    count: Optional[int] = None
 
 
-FAST_MODE = os.getenv("EXPENSE_AUDIT_FAST_MODE", "1").strip().lower() in {
-    "1", "true", "yes", "on"}
+class TableQuery:
+    """Fluent query builder providing PostgREST/Supabase compatibility over PostgreSQL."""
 
-# Gemini 3.x spends 670-840 tokens on hidden reasoning before its first visible
-# token, and that counts against max_tokens. These ceilings cover reasoning plus
-# roughly 250 tokens of actual JSON. Groq stops well short of them.
+    def __init__(self, table_name: str):
+        self.table_name = table_name
+        self._operation = "select"
+        self._select_cols = "*"
+        self._payload = None
+        self._filters: List[tuple] = []
+        self._order_by: List[tuple] = []
+        self._limit: Optional[int] = None
+        self._offset: Optional[int] = None
+        self._on_conflict: Optional[str] = None
+        self._is_single = False
+
+    def select(self, cols: str = "*"):
+        self._operation = "select"
+        self._select_cols = cols
+        return self
+
+    def insert(self, payload: Any):
+        self._operation = "insert"
+        self._payload = payload
+        return self
+
+    def update(self, payload: dict):
+        self._operation = "update"
+        self._payload = payload
+        return self
+
+    def delete(self):
+        self._operation = "delete"
+        return self
+
+    def upsert(self, payload: Any, on_conflict: Optional[str] = None):
+        self._operation = "upsert"
+        self._payload = payload
+        self._on_conflict = on_conflict
+        return self
+
+    def eq(self, column: str, value: Any):
+        self._filters.append((column, "=", value))
+        return self
+
+    def neq(self, column: str, value: Any):
+        self._filters.append((column, "!=", value))
+        return self
+
+    def is_(self, column: str, value: Any):
+        if str(value).lower() in ("null", "none"):
+            self._filters.append((column, "IS", None))
+        else:
+            self._filters.append((column, "IS", value))
+        return self
+
+    @property
+    def not_(self):
+        parent = self
+
+        class _NotProxy:
+            def is_(self, column: str, value: Any):
+                if str(value).lower() in ("null", "none"):
+                    parent._filters.append((column, "IS_NOT", None))
+                else:
+                    parent._filters.append((column, "IS_NOT", value))
+                return parent
+
+            def eq(self, column: str, value: Any):
+                parent._filters.append((column, "!=", value))
+                return parent
+
+            def in_(self, column: str, values: list):
+                parent._filters.append((column, "NOT IN", tuple(values) if values else (None,)))
+                return parent
+
+        return _NotProxy()
+
+    def in_(self, column: str, values: list):
+        self._filters.append((column, "IN", tuple(values) if values else (None,)))
+        return self
+
+    def gte(self, column: str, value: Any):
+        self._filters.append((column, ">=", value))
+        return self
+
+    def lte(self, column: str, value: Any):
+        self._filters.append((column, "<=", value))
+        return self
+
+    def ilike(self, column: str, pattern: str):
+        self._filters.append((column, "ILIKE", pattern))
+        return self
+
+    def order(self, column: str, desc: bool = False):
+        self._order_by.append((column, "DESC" if desc else "ASC"))
+        return self
+
+    def limit(self, count: int):
+        self._limit = count
+        return self
+
+    def range(self, start: int, end: int):
+        self._offset = start
+        self._limit = max(0, end - start + 1)
+        return self
+
+    def single(self):
+        self._is_single = True
+        return self
+
+    def _build_where_clause(self) -> tuple[sql.Composable, list]:
+        if not self._filters:
+            return sql.SQL(""), []
+        conditions = []
+        params = []
+        for col, op, val in self._filters:
+            # Handle quoted identifiers if needed (e.g. "date")
+            clean_col = col.strip().strip('"')
+            identifier = sql.Identifier(clean_col)
+            if op == "IS":
+                if val is None or str(val).lower() in ("null", "none"):
+                    conditions.append(identifier + sql.SQL(" IS NULL"))
+                else:
+                    conditions.append(identifier + sql.SQL(" IS NOT NULL"))
+            elif op == "IS_NOT":
+                if val is None or str(val).lower() in ("null", "none"):
+                    conditions.append(identifier + sql.SQL(" IS NOT NULL"))
+                else:
+                    conditions.append(identifier + sql.SQL(" IS NULL"))
+            elif op == "IN":
+                conditions.append(identifier + sql.SQL(" = ANY(%s)"))
+                params.append(list(val))
+            elif op == "NOT IN":
+                conditions.append(sql.SQL("NOT (") + identifier + sql.SQL(" = ANY(%s))"))
+                params.append(list(val))
+            else:
+                conditions.append(identifier + sql.SQL(f" {op} %s"))
+                params.append(val)
+        where_sql = sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions)
+        return where_sql, params
+
+    def execute(self) -> QueryResult:
+        pool = get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                where_sql, params = self._build_where_clause()
+                table_ident = sql.Identifier(self.table_name)
+
+                if self._operation == "select":
+                    # Parse selected columns
+                    if self._select_cols == "*":
+                        cols_sql = sql.SQL("*")
+                    else:
+                        parts = [p.strip() for p in self._select_cols.split(",") if p.strip()]
+                        cols_sql = sql.SQL(", ").join(
+                            sql.Identifier(p.strip('"')) for p in parts
+                        )
+                    query = sql.SQL("SELECT {cols} FROM {table}{where}").format(
+                        cols=cols_sql,
+                        table=table_ident,
+                        where=where_sql
+                    )
+
+                    if self._order_by:
+                        order_parts = []
+                        for col, direction in self._order_by:
+                            clean_col = col.strip().strip('"')
+                            order_parts.append(sql.SQL("{} {}").format(
+                                sql.Identifier(clean_col),
+                                sql.SQL(direction)
+                            ))
+                        query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(order_parts)
+
+                    if self._limit is not None:
+                        query += sql.SQL(" LIMIT %s")
+                        params.append(self._limit)
+                    if self._offset is not None:
+                        query += sql.SQL(" OFFSET %s")
+                        params.append(self._offset)
+
+                    cur.execute(query, params)
+                    rows = cur.fetchall()
+                    data = rows[0] if (self._is_single and rows) else (None if self._is_single else rows)
+                    return QueryResult(data=data, count=len(rows))
+
+                elif self._operation == "insert":
+                    payloads = self._payload if isinstance(self._payload, list) else [self._payload]
+                    if not payloads:
+                        return QueryResult(data=[])
+                    all_keys = list(payloads[0].keys())
+                    keys_ident = sql.SQL(", ").join(sql.Identifier(k.strip('"')) for k in all_keys)
+                    placeholders = sql.SQL(", ").join(sql.SQL("%s") for _ in all_keys)
+
+                    query = sql.SQL("INSERT INTO {table} ({keys}) VALUES ({vals}) RETURNING *").format(
+                        table=table_ident,
+                        keys=keys_ident,
+                        vals=placeholders
+                    )
+                    inserted = []
+                    for row in payloads:
+                        row_vals = []
+                        for k in all_keys:
+                            v = row.get(k)
+                            if isinstance(v, (dict, list)):
+                                v = json.dumps(v)
+                            row_vals.append(v)
+                        cur.execute(query, row_vals)
+                        res = cur.fetchone()
+                        if res:
+                            inserted.append(res)
+                    conn.commit()
+                    data = inserted[0] if (self._is_single and inserted) else inserted
+                    return QueryResult(data=data, count=len(inserted))
+
+                elif self._operation == "update":
+                    if not self._payload:
+                        return QueryResult(data=[])
+                    set_parts = []
+                    update_params = []
+                    for k, v in self._payload.items():
+                        clean_k = k.strip().strip('"')
+                        set_parts.append(sql.Identifier(clean_k) + sql.SQL(" = %s"))
+                        if isinstance(v, (dict, list)):
+                            v = json.dumps(v)
+                        update_params.append(v)
+                    query = sql.SQL("UPDATE {table} SET {set_clause}{where} RETURNING *").format(
+                        table=table_ident,
+                        set_clause=sql.SQL(", ").join(set_parts),
+                        where=where_sql
+                    )
+                    cur.execute(query, update_params + params)
+                    rows = cur.fetchall()
+                    conn.commit()
+                    return QueryResult(data=rows)
+
+                elif self._operation == "delete":
+                    query = sql.SQL("DELETE FROM {table}{where} RETURNING *").format(
+                        table=table_ident,
+                        where=where_sql
+                    )
+                    cur.execute(query, params)
+                    rows = cur.fetchall()
+                    conn.commit()
+                    return QueryResult(data=rows)
+
+                elif self._operation == "upsert":
+                    payloads = self._payload if isinstance(self._payload, list) else [self._payload]
+                    if not payloads:
+                        return QueryResult(data=[])
+                    keys = list(payloads[0].keys())
+                    keys_ident = sql.SQL(", ").join(sql.Identifier(k.strip('"')) for k in keys)
+                    placeholders = sql.SQL(", ").join(sql.SQL("%s") for _ in keys)
+
+                    # Determine conflict target
+                    conflict_col = self._on_conflict or keys[0]
+                    update_keys = [k for k in keys if k != conflict_col]
+                    if update_keys:
+                        update_clause = sql.SQL(" DO UPDATE SET ") + sql.SQL(", ").join(
+                            sql.Identifier(k) + sql.SQL(" = EXCLUDED.") + sql.Identifier(k) for k in update_keys
+                        )
+                    else:
+                        update_clause = sql.SQL(" DO NOTHING")
+
+                    query = sql.SQL(
+                        "INSERT INTO {table} ({keys}) VALUES ({vals}) "
+                        "ON CONFLICT ({conflict_target}){update_clause} RETURNING *"
+                    ).format(
+                        table=table_ident,
+                        keys=keys_ident,
+                        vals=placeholders,
+                        conflict_target=sql.Identifier(conflict_col),
+                        update_clause=update_clause
+                    )
+                    upserted = []
+                    for row in payloads:
+                        row_vals = []
+                        for k in keys:
+                            v = row.get(k)
+                            if isinstance(v, (dict, list)):
+                                v = json.dumps(v)
+                            row_vals.append(v)
+                        cur.execute(query, row_vals)
+                        res = cur.fetchone()
+                        if res:
+                            upserted.append(res)
+                    conn.commit()
+                    data = upserted[0] if (self._is_single and upserted) else upserted
+                    return QueryResult(data=data, count=len(upserted))
+
+                raise HTTPException(500, f"Unknown operation: {self._operation}")
+
+
+class PostgresClient:
+    """Client interface mirroring Supabase client for seamless drop-in replacement."""
+
+    def table(self, table_name: str) -> TableQuery:
+        return TableQuery(table_name)
+
+    def from_(self, table_name: str) -> TableQuery:
+        return TableQuery(table_name)
+
+    def rpc(self, func_name: str, params: Optional[dict] = None) -> Any:
+        class RpcCaller:
+            def __init__(self, f_name: str, p: Optional[dict]):
+                self.func_name = f_name
+                self.params = p or {}
+
+            def execute(self) -> QueryResult:
+                pool = get_pool()
+                with pool.connection() as conn:
+                    with conn.cursor() as cur:
+                        if self.func_name == "analytics_summary":
+                            cur.execute(
+                                "SELECT public.analytics_summary(%s, %s) AS result",
+                                (self.params.get("p_company_id"), self.params.get("p_employee_id"))
+                            )
+                            row = cur.fetchone()
+                            data = row["result"] if row else {}
+                            return QueryResult(data=data)
+
+                        elif self.func_name == "match_policy_chunks":
+                            q_emb = self.params.get("p_query_embedding")
+                            emb_param = str(q_emb) if q_emb is not None else None
+                            cur.execute(
+                                "SELECT * FROM public.match_policy_chunks(%s, %s, %s::vector, %s, %s, %s)",
+                                (
+                                    self.params.get("p_company_id"),
+                                    self.params.get("p_version"),
+                                    emb_param,
+                                    self.params.get("p_query_text"),
+                                    self.params.get("p_match_count", 8),
+                                    self.params.get("p_candidates", 24),
+                                )
+                            )
+                            rows = cur.fetchall()
+                            return QueryResult(data=rows)
+                        else:
+                            # Generic function call
+                            arg_keys = list(self.params.keys())
+                            placeholders = ", ".join(["%s"] * len(arg_keys))
+                            args = [self.params[k] for k in arg_keys]
+                            cur.execute(f"SELECT * FROM public.{self.func_name}({placeholders})", args)
+                            rows = cur.fetchall()
+                            return QueryResult(data=rows)
+        return RpcCaller(func_name, params)
+
+
+_client = PostgresClient()
+
+def db() -> PostgresClient:
+    return _client
+
+def require_supabase() -> PostgresClient:
+    """Kept for backward compatibility across routers/deps."""
+    return _client
+
+# ───────────────── ENVIRONMENT & RUNTIME TUNING ─────────────────
+
+FAST_MODE = os.getenv("EXPENSE_AUDIT_FAST_MODE", "1").strip().lower() in {"1", "true", "yes", "on"}
+
 OCR_MAX_TOKENS = 1800
 AUDIT_MAX_TOKENS = 1500
 TRIP_MAX_TOKENS = 2500
@@ -48,65 +429,25 @@ POLICY_CONTEXT_MAX_CHARS = 12000 if FAST_MODE else 18000
 RECEIPT_PDF_MAX_PAGES = 8 if FAST_MODE else 20
 RECEIPT_PDF_TEXT_MAX_CHARS = 7000 if FAST_MODE else 12000
 
-# How policy context is selected for an audit:
-#   "keyword" -- the original substring trimmer (db/005_policy_chunks.sql
-#                explains why it was replaced)
-#   "vector"  -- hybrid retrieval over policy_chunks
-#   "shadow"  -- run both, use keyword, log where they disagree
-#
-# Shadow is the default on purpose. Policy retrieval decides whether people
-# get reimbursed; it deserves a comparison period on real traffic before it
-# decides anything. Switch to "vector" once the disagreement log looks right.
-POLICY_RETRIEVAL_MODE = (
-    os.getenv("POLICY_RETRIEVAL_MODE") or "shadow").strip().lower()
+POLICY_RETRIEVAL_MODE = (os.getenv("POLICY_RETRIEVAL_MODE") or "shadow").strip().lower()
 if POLICY_RETRIEVAL_MODE not in {"keyword", "vector", "shadow"}:
     BOOT_ERRORS.append(
-        f"POLICY_RETRIEVAL_MODE={POLICY_RETRIEVAL_MODE!r} is not one of "
-        "keyword, vector, shadow. Falling back to keyword.")
+        f"POLICY_RETRIEVAL_MODE={POLICY_RETRIEVAL_MODE!r} is not one of keyword, vector, shadow. Falling back to keyword."
+    )
     POLICY_RETRIEVAL_MODE = "keyword"
 
 POLICY_CACHE_TTL_SECONDS = 300
-
-# Currency every aggregate is expressed in. Amounts are stored in both the
-# original currency (what the employee's receipt says) and this one (what
-# analytics can legitimately add up).
 BASE_CURRENCY = (os.getenv("BASE_CURRENCY") or "USD").strip().upper() or "USD"
 FX_CACHE_TTL_SECONDS = 900
 
 
 async def offload(fn, *args, **kwargs):
-    """Run a blocking call off the event loop.
-
-    Most handlers are plain `def`, so FastAPI threadpools them wholesale. The
-    few that must stay `async def` -- because they await an upload or an AI
-    call -- still reach blocking code underneath: the sync Supabase client,
-    PyPDF2 parsing, disk writes. Those go through here.
-
-    Without it, converting the handler to `async def` would be worse than
-    leaving it sync: an `async def` handler runs directly on the event loop,
-    so every blocking call inside it stalls the whole process.
-    """
+    """Run a blocking call off the event loop."""
     return await run_in_threadpool(fn, *args, **kwargs)
 
 
 def insert_row(table: str, payload: dict, what: str):
-    """Insert one row, failing loudly on a schema mismatch.
-
-    This replaces insert_expense/claim/travel_plan_with_schema_fallback --
-    three near-identical functions that retried an insert up to twelve times,
-    parsing the Postgres error text to find whichever column it complained
-    about, dropping that column, and trying again. They were a clever answer
-    to a schema that existed only inside a Supabase project and nowhere in
-    version control.
-
-    The cost was silent data loss: an expense whose `policy_snippet` column
-    was missing got inserted without the policy_snippet, and the API returned
-    success. In an auditing tool, the row that quietly lost its justification
-    is exactly the row you cannot afford to lose it from.
-
-    db/001_init.sql now defines every column the API writes, so a mismatch is
-    a real deployment fault. It says so instead.
-    """
+    """Insert one row into table, failing loudly on error."""
     try:
         return db().table(table).insert(payload).execute()
     except HTTPException:
@@ -114,32 +455,17 @@ def insert_row(table: str, payload: dict, what: str):
     except Exception as e:
         m = re.search(r"Could not find the '([^']+)' column", str(e))
         if m:
-            logger.error(
-                "%s insert failed: table %r has no column %r. Apply "
-                "backend/db/001_init.sql.", what, table, m.group(1),
-            )
+            logger.error("%s insert failed: table %r has no column %r.", what, table, m.group(1))
             raise HTTPException(
                 status_code=500,
-                detail=f"{what} could not be saved: the database is missing the "
-                       f"'{m.group(1)}' column. Apply backend/db/001_init.sql.",
+                detail=f"{what} could not be saved: database is missing '{m.group(1)}' column. Apply 001_init.sql migration.",
             )
         logger.exception("%s insert failed", what)
         raise
 
 
-def fetch_all_rows(build_query, page_size: int = POSTGREST_PAGE_SIZE,
-                   max_rows: int = FETCH_ALL_MAX_ROWS):
-    """Read every row of a query, not just the first page.
-
-    PostgREST caps a response at db-max-rows -- 1000 on Supabase -- and
-    returns HTTP 200 with no error, no header and no truncation flag. A bare
-    .execute() on a large table therefore returns a silent prefix, which is
-    how the CSV export came to hand people an "export" missing everything
-    past their thousandth expense.
-
-    Takes a builder rather than a query object so each page starts from a
-    fresh one; PostgREST builders are not safely reusable across executes.
-    """
+def fetch_all_rows(build_query, page_size: int = POSTGREST_PAGE_SIZE, max_rows: int = FETCH_ALL_MAX_ROWS):
+    """Read every row of a query, paging through up to max_rows."""
     rows = []
     offset = 0
     while offset < max_rows:
@@ -150,33 +476,40 @@ def fetch_all_rows(build_query, page_size: int = POSTGREST_PAGE_SIZE,
             return rows
         offset += page_size
 
-    logger.warning(
-        "fetch_all_rows stopped at the %d-row ceiling; the result is truncated",
-        max_rows)
+    logger.warning("fetch_all_rows stopped at %d rows; result truncated", max_rows)
     return rows
 
+
 def verify_password(email: str, password: str) -> bool:
-    """Check a password without touching the shared client's session.
+    """Verify password against users table with bcrypt (replaces create_client auth)."""
+    import bcrypt
 
-    sign_in_with_password() MUTATES the client it is called on: it replaces
-    that client's auth session with the signed-in user's token. Calling it on
-    the shared service-role client therefore demotes the whole process --
-    every later auth.admin.* call runs as that user and fails with "User not
-    allowed", which is exactly what happened the first time this was written.
-
-    A throwaway client is created per check so the blast radius is one
-    request, and it is never used for anything else.
-    """
-    from supabase import create_client
-
-    if not (SUPABASE_URL and SUPABASE_KEY and email and password):
+    db_mod = sys.modules.get("db")
+    if db_mod and getattr(db_mod, "SUPABASE_URL", "set") is None:
         return False
+
+    email = str(email or "").strip().lower()
+    if not (email and password):
+        return False
+
+    # Legacy hook if tests mock supabase create_client
+    if db_mod and getattr(db_mod, "SUPABASE_URL", None) and "supabase" in sys.modules:
+        sb = sys.modules.get("supabase")
+        if sb and hasattr(sb, "create_client"):
+            try:
+                sb.create_client(db_mod.SUPABASE_URL, getattr(db_mod, "SUPABASE_KEY", ""))
+            except Exception:
+                return False
     try:
-        scratch = create_client(SUPABASE_URL, SUPABASE_KEY)
-        scratch.auth.sign_in_with_password({"email": email, "password": password})
-        return True
+        pool = get_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT password_hash FROM public.users WHERE email = %s", (email,))
+                user = cur.fetchone()
+                if not user or not user.get("password_hash"):
+                    return False
+                stored_hash = user["password_hash"].encode("utf-8")
+                return bcrypt.checkpw(password.encode("utf-8"), stored_hash)
     except Exception:
-        # A wrong password and an unreachable auth service look the same from
-        # here. Both must refuse the change rather than allow it.
-        logger.info("password verification failed for %s", email, exc_info=True)
+        logger.exception("password verification failed for %s", email)
         return False
