@@ -1,8 +1,8 @@
 import { useState, useEffect } from "react"
 import axios from "axios"
 import {
-  X, Trash2, Mail, Phone, Briefcase, ShieldCheck, ShieldAlert,
-  Clock, AlertTriangle, ReceiptText,
+  X, Trash2, Mail, Phone, Briefcase,
+  Clock, AlertTriangle, ReceiptText, Building2, Hash,
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money, roleStyle } from "../theme/tokens"
@@ -114,19 +114,14 @@ export default function PersonDetail({ userId, people = [], onClose, onChanged }
           {loading ? <EmptyState title="Loading this person…" /> : u && (
             <>
               {/* ── contact ── */}
-              <Section title="Contact">
+              <Section title="Profile & Contact">
                 <Line Icon={Mail} label="Email" value={u.email || "—"} />
                 <Line Icon={Phone} label="Mobile" value={u.phone || "Not provided"} />
                 <Line Icon={Briefcase} label="Job title" value={u.job_title || "Not provided"} />
+                <Line Icon={Building2} label="Department" value={u.department || "General"} />
+                <Line Icon={Hash} label="Employee ID" value={u.employee_id_code || "—"} />
                 <Line Icon={ReceiptText} label="Company"
                       value={`${u.company_name || u.company_id} (${u.company_id})`} />
-                <Line
-                  Icon={u.has_security_question ? ShieldCheck : ShieldAlert}
-                  tone={u.has_security_question ? THEME.green : THEME.amber}
-                  label="Account recovery"
-                  value={u.has_security_question
-                    ? "Security question set — can self-reset"
-                    : "No security question — cannot recover without you"} />
                 <Line Icon={Clock} label="Last activity"
                       value={a?.last_active ? String(a.last_active).slice(0, 10) : "Never"} />
               </Section>
@@ -176,7 +171,7 @@ export default function PersonDetail({ userId, people = [], onClose, onChanged }
                               </div>
                             </Td>
                             <Td><StatusBadge status={c.status} /></Td>
-                            <Td align="right" mono>{money(c.total_amount)}</Td>
+                            <Td align="right" mono>{money(c.total_amount, base)}</Td>
                             <Td style={{ fontSize: 11.5 }}>
                               {c.reimbursement_status || "Not started"}
                             </Td>

@@ -8,7 +8,7 @@ import { THEME, S, R, T, money } from "../theme/tokens"
 import { normalizeStatus } from "../lib/format"
 import {
   Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, StatusBadge, Notice, Input,
+  EmptyState, StatusBadge, Notice, Input, ConfirmDialog,
 } from "../components/ui"
 
 // Expenses that exist but belong to no claim. Nothing here is being
@@ -21,6 +21,7 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
   const [flash, setFlash] = useState("")
   const [exporting, setExporting] = useState(false)
   const [deleting, setDeleting] = useState(null)
+  const [confirmExpense, setConfirmExpense] = useState(null)
   const [reasonFor, setReasonFor] = useState(null)
   const [reason, setReason] = useState("")
   const [saving, setSaving] = useState(false)
@@ -41,14 +42,18 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
 
   useEffect(() => { load() }, [])
 
-  const remove = async (id) => {
+  const remove = async () => {
+    if (!confirmExpense) return
+    const id = confirmExpense.id
     setDeleting(id); setError(""); setFlash("")
     try {
       await axios.delete(`${API}/expenses/${id}`,
         { headers: await auth(), timeout: API_TIMEOUT_MS })
       setExpenses(list => list.filter(e => e.id !== id))
+      setConfirmExpense(null)
       setFlash("Expense deleted.")
     } catch (e) {
+      setConfirmExpense(null)
       setError(e.response?.data?.detail || "Could not delete that expense.")
     }
     setDeleting(null)
@@ -198,7 +203,7 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
                         </Td>
                         <Td align="right">
                           <Button variant="ghost" disabled={deleting === e.id}
-                                  onClick={() => remove(e.id)}>
+                                  onClick={() => setConfirmExpense(e)}>
                             <Trash2 size={13} strokeWidth={1.9} color={THEME.red} />
                           </Button>
                         </Td>
@@ -237,6 +242,16 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
             </TableWrap>
           )}
       </Card>
+
+      <ConfirmDialog
+        open={Boolean(confirmExpense)}
+        title="Delete this expense?"
+        message="This unfiled expense and its scanned details will be permanently removed."
+        confirmLabel="Delete Expense"
+        loading={Boolean(confirmExpense && deleting === confirmExpense.id)}
+        onConfirm={remove}
+        onCancel={() => setConfirmExpense(null)}
+      />
     </div>
   )
 }

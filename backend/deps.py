@@ -1,12 +1,17 @@
-import hashlib
+import base64
+import os
+import uuid
+from functools import lru_cache
+
+import httpx
 import logging
 from dataclasses import dataclass
 
 import jwt
 from fastapi import Depends, HTTPException, Header
 
-from config import JWT_ALGORITHM, JWT_SECRET, _auth_cache
-from db import db, require_supabase
+from config import _auth_cache
+from db import db, get_pool
 
 logger = logging.getLogger(__name__)
 
@@ -18,37 +23,121 @@ logger = logging.getLogger(__name__)
 class AuthUser:
     id: str
     email: str
+    full_name: str = ""
 
 
-def _token_key(token: str) -> str:
-    """Cache key for a bearer token."""
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+@lru_cache(maxsize=1)
+def clerk_keys():
+    key = os.environ["VITE_CLERK_PUBLISHABLE_KEY"].split("_", 2)[2]
+    host = base64.b64decode(key + "==").decode().removesuffix("$")
+    issuer = f"https://{host}"
+    return issuer, jwt.PyJWKClient(f"{issuer}/.well-known/jwks.json")
+
+
+def _auto_provision_from_roster(conn, user_id: str, email: str, fallback_name: str = "") -> None:
+    """If the verified email is pre-listed in an active/invited company roster,
+    attach their profile directly to that company with their assigned role."""
+    has_profile = conn.execute(
+        "SELECT 1 FROM public.profiles WHERE id = %s",
+        (user_id,),
+    ).fetchone()
+    if has_profile:
+        return
+
+    roster_match = conn.execute(
+        """
+        SELECT r.id, r.company_id, r.employee_id_code, r.full_name, r.role, r.department,
+               c.name AS company_name
+        FROM public.company_roster r
+        JOIN public.companies c ON c.id = r.company_id
+        WHERE lower(r.email) = %s AND r.status IN ('active', 'invited')
+        ORDER BY r.created_at DESC
+        LIMIT 1
+        """,
+        (email.lower(),),
+    ).fetchone()
+    if not roster_match:
+        return
+
+    full_name = str(roster_match.get("full_name") or fallback_name or email).strip()
+    role = str(roster_match.get("role") or "employee").strip().lower()
+    conn.execute(
+        """
+        INSERT INTO public.profiles (
+            id, full_name, role, company_id, company_name, department, employee_id_code
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (id) DO NOTHING
+        """,
+        (
+            user_id,
+            full_name,
+            role,
+            roster_match["company_id"],
+            roster_match.get("company_name"),
+            roster_match.get("department") or "General",
+            roster_match.get("employee_id_code"),
+        ),
+    )
+    conn.execute(
+        "UPDATE public.company_roster SET user_id = %s, status = 'active' WHERE id = %s",
+        (user_id, roster_match["id"]),
+    )
 
 
 def get_current_user(authorization: str = Header(None)) -> AuthUser:
-    """Authenticate bearer JWT token issued by self-hosted auth."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing token")
-    token = authorization.split(" ")[1]
-
-    cached = _auth_cache.get(_token_key(token))
-    if cached is not None:
-        return cached
-
+    token = authorization.removeprefix("Bearer ")
+    issuer, keys = clerk_keys()
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        user_id = payload.get("sub") or payload.get("id")
-        email = payload.get("email") or ""
-        if not user_id:
-            raise HTTPException(401, "Invalid token payload")
-        user = AuthUser(id=str(user_id), email=email)
-        _auth_cache.set(_token_key(token), user)
-        return user
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(401, "Token has expired")
-    except (jwt.InvalidTokenError, Exception):
-        logger.info("token validation failed", exc_info=True)
-        raise HTTPException(401, "Invalid token")
+        claims = jwt.decode(token, keys.get_signing_key_from_jwt(token).key,
+                            algorithms=["RS256"], issuer=issuer,
+                            options={"require": ["exp", "iat", "sub", "sid", "azp"]})
+    except jwt.PyJWTError:
+        raise HTTPException(401, "Invalid Clerk session")
+    origins = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1")
+               for port in (5173, 5174, 5175)}
+    origins.update(origin.strip() for origin in os.getenv("FRONTEND_ORIGINS", "").split(",") if origin.strip())
+    if claims["azp"] not in origins or claims.get("sts") == "pending":
+        raise HTTPException(401, "Invalid Clerk session")
+    subject = claims["sub"]
+    user_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{issuer}/{subject}"))
+    with get_pool().connection() as conn:
+        row = conn.execute("SELECT id, email FROM public.users WHERE id = %s", (user_id,)).fetchone()
+        if row:
+            _auto_provision_from_roster(conn, str(row["id"]), row["email"])
+            conn.commit()
+            return AuthUser(str(row["id"]), row["email"])
+
+        response = httpx.get(f"https://api.clerk.com/v1/users/{subject}",
+                             headers={"Authorization": "Bearer " + os.environ["CLERK_SECRET_KEY"]}, timeout=10)
+        if response.status_code != 200:
+            raise HTTPException(503, "Could not load Clerk user")
+        account = response.json()
+        email = next((item["email_address"] for item in account["email_addresses"]
+                      if item["id"] == account["primary_email_address_id"]
+                      and item.get("verification", {}).get("status") == "verified"), None)
+        if not email:
+            raise HTTPException(403, "Verify your primary email in Clerk first")
+        email_clean = email.strip().lower()
+        name = " ".join(filter(None, [account.get("first_name"), account.get("last_name")])) or email_clean
+
+        by_email = conn.execute("SELECT id, email FROM public.users WHERE lower(email) = %s", (email_clean,)).fetchone()
+        if by_email:
+            effective_id = str(by_email["id"])
+            effective_email = by_email["email"]
+        else:
+            effective_id = user_id
+            effective_email = email_clean
+            conn.execute(
+                "INSERT INTO public.users (id, email, password_hash) VALUES (%s, %s, '!') ON CONFLICT (id) DO NOTHING",
+                (effective_id, effective_email),
+            )
+
+        _auto_provision_from_roster(conn, effective_id, effective_email, fallback_name=name)
+        conn.commit()
+        return AuthUser(effective_id, effective_email, full_name=name)
+
 
 # ───────────────── AUTHORIZATION ─────────────────
 

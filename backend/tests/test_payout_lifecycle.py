@@ -28,7 +28,8 @@ def test_payout_maker_checker_segregation():
 
 
 def test_bank_bulk_csv_generation():
-    payout_items = [
+    from typing import Any
+    payout_items: list[dict[str, Any]] = [
         {"claim_id": "claim-1", "amount_inr": 2500.0, "claims": {"employee_name": "Priya Sharma"}},
         {"claim_id": "claim-2", "amount_inr": 4200.0, "claims": {"employee_name": "Rahul Verma"}},
     ]

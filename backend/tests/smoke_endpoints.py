@@ -16,10 +16,10 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import httpx  # noqa: E402  (comes with the openai/supabase dependency tree)
+import httpx  # noqa: E402
 
 import config  # noqa: E402  loads .env
-from db import db, supabase  # noqa: E402
+from db import db  # noqa: E402
 
 BASE = os.getenv("SMOKE_BASE_URL", "http://127.0.0.1:8000")
 COMPANY = f"smoke-{uuid.uuid4().hex[:8]}"
@@ -40,21 +40,27 @@ def record(method, path, status, expected, note=""):
 
 
 def make_user(role):
-    """Create a confirmed auth user + profile, and return (id, email)."""
+    """Create a confirmed user + profile, and return (id, email, token)."""
+    import datetime
+    import bcrypt
+    import jwt
+
     email = f"smoke-{uuid.uuid4().hex[:10]}@audixa-smoke.invalid"
-    created = supabase.auth.admin.create_user({
-        "email": email, "password": PASSWORD, "email_confirm": True,
-    })
-    uid = str(created.user.id)
+    uid = str(uuid.uuid4())
+    pw_hash = bcrypt.hashpw(PASSWORD.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    db().table("users").insert({
+        "id": uid, "email": email, "password_hash": pw_hash,
+    }).execute()
     db().table("profiles").insert({
         "id": uid, "full_name": f"Smoke {role}", "role": role, "company_id": COMPANY,
     }).execute()
-    return uid, email
-
-
-def token_for(email):
-    r = supabase.auth.sign_in_with_password({"email": email, "password": PASSWORD})
-    return r.session.access_token
+    payload = {
+        "sub": uid,
+        "email": email,
+        "exp": datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=24),
+    }
+    token = jwt.encode(payload, config.JWT_SECRET, algorithm="HS256")
+    return uid, email, token
 
 
 def main():
@@ -63,13 +69,13 @@ def main():
 
     created_users = []
     try:
-        emp_id, emp_email = make_user("employee"); created_users.append(emp_id)
-        fin_id, fin_email = make_user("finance");  created_users.append(fin_id)
-        adm_id, adm_email = make_user("admin");    created_users.append(adm_id)
+        emp_id, emp_email, emp_tok = make_user("employee"); created_users.append(emp_id)
+        fin_id, fin_email, fin_tok = make_user("finance");  created_users.append(fin_id)
+        adm_id, adm_email, adm_tok = make_user("admin");    created_users.append(adm_id)
 
-        emp = {"Authorization": f"Bearer {token_for(emp_email)}"}
-        fin = {"Authorization": f"Bearer {token_for(fin_email)}"}
-        adm = {"Authorization": f"Bearer {token_for(adm_email)}"}
+        emp = {"Authorization": f"Bearer {emp_tok}"}
+        fin = {"Authorization": f"Bearer {fin_tok}"}
+        adm = {"Authorization": f"Bearer {adm_tok}"}
 
         c = httpx.Client(base_url=BASE, timeout=60.0)
 
@@ -151,6 +157,20 @@ def main():
         record("POST", "/claims", r.status_code, {200}, f"id={str(claim_id)[:8]}")
 
         if claim_id:
+            # Attach an expense to satisfy minimum-expense requirement
+            db().table("expenses").insert({
+                "id": str(uuid.uuid4()),
+                "company_id": COMPANY,
+                "employee_id": emp_id,
+                "claim_id": claim_id,
+                "expense_type": "Meals",
+                "vendor_name": "Smoke Vendor",
+                "amount": 120.0,
+                "amount_inr": 120.0,
+                "currency": "INR",
+                "status": "Approved",
+            }).execute()
+
             record("POST", "/claims/{id}/submit",
                    c.post(f"/claims/{claim_id}/submit", headers=emp).status_code, {200})
 
@@ -225,9 +245,14 @@ def main():
         for uid in created_users:
             try:
                 db().table("profiles").delete().eq("id", uid).execute()
-                supabase.auth.admin.delete_user(uid)
+                db().table("users").delete().eq("id", uid).execute()
             except Exception as e:
                 print(f"  {YELLOW}could not delete {uid}: {str(e)[:70]}{OFF}")
+        try:
+            from db import close_pool
+            close_pool()
+        except Exception:
+            pass
 
     passed = sum(1 for ok, *_ in results if ok)
     total = len(results)

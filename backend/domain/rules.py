@@ -95,8 +95,21 @@ def _match_applies_to(expense: Dict[str, Any], applies_to: Dict[str, Any]) -> bo
     cat_filter = applies_to.get("category")
     if cat_filter:
         exp_cat = str(expense.get("category") or "").strip().lower()
-        if not any(c.lower() in exp_cat or exp_cat in c.lower() for c in cat_filter):
-            return False
+        matches_cat = any(c.lower() in exp_cat or exp_cat in c.lower() for c in cat_filter)
+        if matches_cat:
+            return True
+
+        # Also check if expense has alcohol or prohibited flags/line items
+        if any("alcohol" in str(c).lower() for c in cat_filter):
+            if expense.get("has_alcohol"):
+                return True
+            line_items = expense.get("line_items") or []
+            if isinstance(line_items, list) and any(
+                isinstance(item, dict) and item.get("is_alcohol") for item in line_items
+            ):
+                return True
+
+        return False
 
     return True
 
@@ -128,13 +141,20 @@ def evaluate_expense_rules(
     result = RuleEvaluationResult(is_compliant=True)
 
     for rule_entry in rules_to_run:
-        # Some tables store under 'rule' JSON column
-        rule = rule_entry.get("rule", rule_entry)
-        rule_id = rule_entry.get("rule_key") or rule_entry.get("id") or rule.get("id", "rule")
-        applies_to = rule.get("applies_to", {"all": True})
-        check = rule.get("check", {})
-        on_violation = rule.get("on_violation", {})
-        source_clause = rule_entry.get("source_clause") or rule.get("source_clause", "")
+        rule_raw = rule_entry.get("rule", rule_entry)
+        rule = rule_raw if isinstance(rule_raw, dict) else {}
+        rule_id = str(rule_entry.get("rule_key") or rule_entry.get("id") or rule.get("id", "rule"))
+        applies_to_raw = rule.get("applies_to", {"all": True})
+        applies_to: dict[str, Any] = applies_to_raw if isinstance(applies_to_raw, dict) else {"all": True}
+        raw_check = rule.get("check")
+        check: dict[str, Any] = raw_check if isinstance(raw_check, dict) else {}
+        raw_on_violation = rule.get("on_violation")
+        on_violation: dict[str, Any] = raw_on_violation if isinstance(raw_on_violation, dict) else {}
+        raw_by_grade = rule.get("by_grade")
+        by_grade: dict[str, Any] = raw_by_grade if isinstance(raw_by_grade, dict) else {}
+        raw_by_city = rule.get("by_city_tier")
+        by_city: dict[str, Any] = raw_by_city if isinstance(raw_by_city, dict) else {}
+        source_clause = str(rule_entry.get("source_clause") or rule.get("source_clause", ""))
 
         if not _match_applies_to(expense, applies_to):
             continue
@@ -144,11 +164,14 @@ def evaluate_expense_rules(
 
         # 1. CATEGORY BLOCK (Prohibited spend)
         if check_type == "category_block":
+            reason_msg = str(on_violation.get("message", f"Category '{category}' is non-reimbursable."))
+            if (expense.get("has_alcohol") or any(isinstance(it, dict) and it.get("is_alcohol") for it in (expense.get("line_items") or []))) and any("alcohol" in str(c).lower() for c in applies_to.get("category", [])):
+                reason_msg = "Receipt contains prohibited alcohol or bar spend."
             violation = RuleViolation(
                 rule_id=rule_id,
                 rule_type="category_block",
                 severity="high",
-                message=on_violation.get("message", f"Category '{category}' is non-reimbursable."),
+                message=reason_msg,
                 source_clause=source_clause,
             )
             result.hard_stops.append(violation)
@@ -157,14 +180,14 @@ def evaluate_expense_rules(
 
         # 2. RECEIPT REQUIRED
         if check_type == "receipt_required":
-            min_amount = float(check.get("min_amount", 500))
+            min_amount = float(str(check.get("min_amount") or 500))
             if receipt_missing or not (expense.get("receipt_url") or expense.get("image_url")):
                 if amount > min_amount:
                     violation = RuleViolation(
                         rule_id=rule_id,
                         rule_type="receipt_required",
-                        severity=on_violation.get("severity", "medium"),
-                        message=on_violation.get("message", f"Receipt missing for amount exceeding ₹{min_amount}."),
+                        severity=str(on_violation.get("severity", "medium")),
+                        message=str(on_violation.get("message", f"Receipt missing for amount exceeding ₹{min_amount}.")),
                         limit=min_amount,
                         actual=amount,
                         source_clause=source_clause,
@@ -175,19 +198,17 @@ def evaluate_expense_rules(
 
         # 3. AMOUNT CAP
         if check_type == "amount_cap":
-            limit = float(check.get("limit", 0))
+            limit = float(str(check.get("limit") or 0))
 
             # Check Grade Scaling
-            by_grade = rule.get("by_grade", {})
             if emp_grade in by_grade:
-                limit = float(by_grade[emp_grade])
+                limit = float(str(by_grade[emp_grade]))
             elif "L7+" in by_grade and emp_grade in {"L7", "L8", "L9", "DIR", "VP", "CXO"}:
-                limit = float(by_grade["L7+"])
+                limit = float(str(by_grade["L7+"]))
 
             # Check City Tier Scaling
-            by_city = rule.get("by_city_tier", {})
             if city_tier in by_city:
-                limit = float(by_city[city_tier])
+                limit = float(str(by_city[city_tier]))
 
             # Check Pre-Approved Trip Envelope
             if category in trip_envelope:
@@ -199,8 +220,8 @@ def evaluate_expense_rules(
                 violation = RuleViolation(
                     rule_id=rule_id,
                     rule_type="amount_cap",
-                    severity=on_violation.get("severity", "medium"),
-                    message=on_violation.get("message", f"Amount of ₹{amount:,.2f} exceeds cap of ₹{limit:,.2f} by ₹{delta:,.2f}."),
+                    severity=str(on_violation.get("severity", "medium")),
+                    message=str(on_violation.get("message", f"Amount of ₹{amount:,.2f} exceeds cap of ₹{limit:,.2f} by ₹{delta:,.2f}.")),
                     limit=limit,
                     actual=amount,
                     delta=delta,
@@ -214,13 +235,14 @@ def evaluate_expense_rules(
 
         # 4. DOCUMENT TYPE (e.g. tax invoice required, UPI screenshot blocked)
         if check_type == "document_type":
-            disallowed = [d.lower() for d in check.get("disallowed", [])]
+            raw_disallowed = check.get("disallowed")
+            disallowed: list[str] = [str(d).lower() for d in raw_disallowed] if isinstance(raw_disallowed, list) else []
             if doc_type in disallowed or "upi" in doc_type:
                 violation = RuleViolation(
                     rule_id=rule_id,
                     rule_type="document_type",
-                    severity=on_violation.get("severity", "medium"),
-                    message=on_violation.get("message", f"Document type '{doc_type}' not accepted for {category}. GST tax invoice required."),
+                    severity=str(on_violation.get("severity", "medium")),
+                    message=str(on_violation.get("message", f"Document type '{doc_type}' not accepted for {category}. GST tax invoice required.")),
                     source_clause=source_clause,
                 )
                 result.violations.append(violation)
@@ -229,7 +251,7 @@ def evaluate_expense_rules(
 
         # 5. TIME WINDOW (Filing within N days)
         if check_type == "time_window" and tx_date_str:
-            max_days = int(check.get("max_days", 60))
+            max_days = int(float(str(check.get("max_days") or 60)))
             try:
                 tx_d = datetime.strptime(tx_date_str[:10], "%Y-%m-%d").date()
                 days_diff = (date.today() - tx_d).days
@@ -237,7 +259,7 @@ def evaluate_expense_rules(
                     violation = RuleViolation(
                         rule_id=rule_id,
                         rule_type="time_window",
-                        severity=on_violation.get("severity", "low"),
+                        severity=str(on_violation.get("severity", "low")),
                         message=f"Expense from {days_diff} days ago exceeds the {max_days}-day submission window.",
                         limit=float(max_days),
                         actual=float(days_diff),

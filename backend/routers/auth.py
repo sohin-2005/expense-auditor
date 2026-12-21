@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 
 from config import JWT_ALGORITHM, JWT_EXPIRY_HOURS, JWT_SECRET, _policy_cache
 from db import db, get_pool
-from deps import Principal, get_principal
+from deps import AuthUser, Principal, get_current_user, get_principal, invalidate_profile
 from domain.credentials import (
     SECURITY_QUESTIONS,
     hash_answer,
@@ -156,6 +156,353 @@ def get_sample_policy_template():
     }
 
 
+async def _provision_company_records(
+    *,
+    comp_name: str,
+    code: str,
+    domain: Optional[str],
+    gstin: Optional[str],
+    currency: str,
+    adm_name: str,
+    adm_email: str,
+    admin_user_id: str,
+    pw_hash: Optional[str],
+    security_question: Optional[str],
+    ans_hash: Optional[str],
+    policy_text: Optional[str],
+    policy_file_name: Optional[str],
+    policies: Optional[Dict[str, Any]],
+    finance_emails: Optional[List[str]],
+    manager_emails: Optional[List[str]],
+    roster: Optional[List[Dict[str, Any]]],
+    create_user_row: bool,
+) -> Dict[str, Any]:
+    """Shared transactional company provisioning for both Clerk onboarding and standalone registration."""
+    pool = get_pool()
+    now_dt = datetime.utcnow()
+
+    pol = policies or {}
+    auto_approval_limit = float(pol.get("auto_approval_limit") or 2000)
+    receipt_mandatory_limit = float(pol.get("receipt_mandatory_limit") or 500)
+    mileage_rate_inr = float(pol.get("mileage_rate_inr") or 12)
+    submission_window_days = int(pol.get("submission_window_days") or 30)
+    categories = pol.get("categories") or [
+        "Travel", "Lodging", "Meals", "Software", "Equipment", "Office Supplies"
+    ]
+
+    clean_settings = {
+        "auto_approval_limit": auto_approval_limit,
+        "receipt_mandatory_limit": receipt_mandatory_limit,
+        "mileage_rate_inr": mileage_rate_inr,
+        "submission_window_days": submission_window_days,
+        "categories": categories,
+    }
+    clean_domain = str(domain or "").strip().lower() or None
+    clean_gstin = str(gstin or "").strip().upper() or None
+    effective_policy_text = str(policy_text or "").strip() or STANDARD_B2B_POLICY_TEXT
+    effective_file_name = str(policy_file_name or "").strip() or "Corporate_Expense_Policy.txt"
+
+    try:
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                # 1. Ensure company doesn't already exist
+                cur.execute("SELECT id FROM public.companies WHERE id = %s", (code,))
+                if cur.fetchone():
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"A company with code '{code}' already exists. Please choose a different company code.",
+                    )
+
+                if create_user_row:
+                    # 2. Ensure admin email doesn't already exist
+                    cur.execute("SELECT id FROM public.users WHERE lower(email) = %s", (adm_email,))
+                    if cur.fetchone():
+                        raise HTTPException(
+                            status_code=409,
+                            detail="An account with that email already exists. Please sign in.",
+                        )
+                    # 3. Insert Admin user first
+                    cur.execute(
+                        "INSERT INTO public.users (id, email, password_hash, must_set_password, created_at) VALUES (%s, %s, %s, false, %s)",
+                        (admin_user_id, adm_email, pw_hash or "!", now_dt),
+                    )
+                else:
+                    # Guard against double-provisioning an already-onboarded Clerk user
+                    cur.execute("SELECT company_id FROM public.profiles WHERE id = %s", (admin_user_id,))
+                    if cur.fetchone():
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Your account is already linked to a company workspace.",
+                        )
+
+                # 4. Insert into companies
+                cur.execute(
+                    """
+                    INSERT INTO public.companies (id, name, domain, gstin, currency, created_by, settings, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (code, comp_name, clean_domain, clean_gstin, currency or "INR", admin_user_id, json.dumps(clean_settings), now_dt, now_dt),
+                )
+
+                # 5. Insert Admin profile (Role = admin)
+                cur.execute(
+                    """
+                    INSERT INTO public.profiles (
+                        id, full_name, role, company_id, company_name,
+                        security_question, security_answer_hash, security_set_at,
+                        department, employee_id_code, created_at, updated_at
+                    ) VALUES (%s, %s, 'admin', %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        admin_user_id,
+                        adm_name,
+                        code,
+                        comp_name,
+                        security_question,
+                        ans_hash,
+                        now_dt if ans_hash else None,
+                        "Executive",
+                        "ADM-001",
+                        now_dt,
+                        now_dt,
+                    ),
+                )
+
+                # Add Admin to company_roster as well
+                cur.execute(
+                    """
+                    INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status, user_id)
+                    VALUES (%s, %s, %s, %s, 'admin', 'Executive', 'active', %s)
+                    ON CONFLICT (company_id, email) DO NOTHING
+                    """,
+                    (code, "ADM-001", adm_email, adm_name, admin_user_id),
+                )
+
+                # 6. Policy Version & Rules
+                version_id = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO public.policy_versions (id, company_id, version, status, activated_at, created_at)
+                    VALUES (%s, %s, 1, 'active', %s, %s)
+                    """,
+                    (version_id, code, now_dt, now_dt),
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO public.policy_rules (policy_version_id, rule_key, rule, source_clause, review_status)
+                    VALUES 
+                    (%s, 'max_single_expense_auto_approve', %s, 'Company Onboarding Configuration', 'approved'),
+                    (%s, 'receipt_mandatory_threshold', %s, 'Company Onboarding Configuration', 'approved'),
+                    (%s, 'mileage_rate', %s, 'Company Onboarding Configuration', 'approved')
+                    """,
+                    (
+                        version_id, json.dumps({"max_amount": auto_approval_limit}),
+                        version_id, json.dumps({"min_amount": receipt_mandatory_limit}),
+                        version_id, json.dumps({"rate_per_km": mileage_rate_inr}),
+                    ),
+                )
+
+                # 6b. Initial mileage rates in public.mileage_rates
+                cur.execute(
+                    """
+                    INSERT INTO public.mileage_rates (company_id, unit, rate, currency, effective_from)
+                    VALUES (%s, 'km', %s, %s, CURRENT_DATE),
+                           (%s, 'mi', %s, %s, CURRENT_DATE)
+                    ON CONFLICT (company_id, unit, effective_from) DO UPDATE SET rate = EXCLUDED.rate
+                    """,
+                    (code, mileage_rate_inr, currency or "INR", code, round(mileage_rate_inr * 1.60934, 2), currency or "INR"),
+                )
+
+                # 7. Approval Matrix Rules for this company
+                cur.execute(
+                    """
+                    INSERT INTO public.approval_rules (company_id, min_amount, max_amount, risk_band, steps)
+                    VALUES
+                      (%s, 0, %s, 'Low', '["auto"]'::jsonb),
+                      (%s, 0, %s, 'Medium', '["manager"]'::jsonb),
+                      (%s, 0, %s, 'High', '["manager", "finance"]'::jsonb),
+                      (%s, %s, 10000, 'Low', '["manager"]'::jsonb),
+                      (%s, %s, 10000, 'Medium', '["manager"]'::jsonb),
+                      (%s, %s, 10000, 'High', '["manager", "finance"]'::jsonb),
+                      (%s, 10000, 50000, 'Low', '["manager", "finance"]'::jsonb),
+                      (%s, 10000, 50000, 'Medium', '["manager", "finance"]'::jsonb),
+                      (%s, 10000, 50000, 'High', '["manager", "finance"]'::jsonb),
+                      (%s, 50000, null, 'Low', '["manager", "finance", "senior_mgmt"]'::jsonb),
+                      (%s, 50000, null, 'Medium', '["manager", "finance", "senior_mgmt"]'::jsonb),
+                      (%s, 50000, null, 'High', '["manager", "finance", "senior_mgmt"]'::jsonb)
+                    """,
+                    (
+                        code, auto_approval_limit,
+                        code, auto_approval_limit,
+                        code, auto_approval_limit,
+                        code, auto_approval_limit,
+                        code, auto_approval_limit,
+                        code, auto_approval_limit,
+                        code,
+                        code,
+                        code,
+                        code,
+                        code,
+                        code,
+                    ),
+                )
+
+                # 8. Seed Key Personnel (Finance emails)
+                for idx, f_email in enumerate((finance_emails or []), start=1):
+                    cl_f = str(f_email or "").strip().lower()
+                    if cl_f and "@" in cl_f and cl_f != adm_email:
+                        cur.execute(
+                            """
+                            INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status)
+                            VALUES (%s, %s, %s, %s, 'finance', 'Finance & Accounts', 'invited')
+                            ON CONFLICT (company_id, email) DO NOTHING
+                            """,
+                            (code, f"FIN-{code[:3].upper()}-{idx:02d}", cl_f, cl_f.split("@")[0].title()),
+                        )
+
+                # 9. Seed Key Personnel (Manager emails)
+                for idx, m_email in enumerate((manager_emails or []), start=1):
+                    cl_m = str(m_email or "").strip().lower()
+                    if cl_m and "@" in cl_m and cl_m != adm_email:
+                        cur.execute(
+                            """
+                            INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status)
+                            VALUES (%s, %s, %s, %s, 'manager', 'Operations', 'invited')
+                            ON CONFLICT (company_id, email) DO NOTHING
+                            """,
+                            (code, f"MGR-{code[:3].upper()}-{idx:02d}", cl_m, cl_m.split("@")[0].title()),
+                        )
+
+                # 10. Seed Bulk Roster (if uploaded in wizard)
+                for r_item in (roster or []):
+                    r_email = str(r_item.get("email") or "").strip().lower()
+                    if r_email and "@" in r_email and r_email != adm_email:
+                        cur.execute(
+                            """
+                            INSERT INTO public.company_roster (
+                                company_id, employee_id_code, email, full_name, role, department, status, temp_password
+                            ) VALUES (%s, %s, %s, %s, %s, %s, 'active', %s)
+                            ON CONFLICT (company_id, email) DO UPDATE
+                            SET employee_id_code = EXCLUDED.employee_id_code,
+                                full_name = EXCLUDED.full_name,
+                                role = EXCLUDED.role,
+                                department = EXCLUDED.department,
+                                temp_password = EXCLUDED.temp_password
+                            """,
+                            (
+                                code,
+                                r_item.get("employee_id_code") or f"EMP-{code[:3].upper()}",
+                                r_email,
+                                r_item.get("full_name") or r_email.split("@")[0].title(),
+                                r_item.get("role") or "employee",
+                                r_item.get("department") or "General",
+                                r_item.get("temp_password"),
+                            ),
+                        )
+
+                # 11. Ingest Company Policy Document (Uploaded by user or Standard B2B Policy)
+                cur.execute(
+                    """
+                    INSERT INTO public.policies (company_id, policy_text, file_name, uploaded_at, version)
+                    VALUES (%s, %s, %s, %s, 1)
+                    ON CONFLICT (company_id) DO UPDATE 
+                    SET policy_text = EXCLUDED.policy_text, file_name = EXCLUDED.file_name, uploaded_at = EXCLUDED.uploaded_at, version = 1
+                    """,
+                    (code, effective_policy_text, effective_file_name, now_dt),
+                )
+
+                conn.commit()
+
+        # Cache in memory and embed vector chunks
+        _policy_cache.set(str(code), effective_policy_text)
+        try:
+            await ingest_policy_chunks(code, effective_policy_text, 1)
+        except Exception:
+            logger.exception("Initial policy chunk ingestion failed for %s", code)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Company registration failed for %s: %s", code, e)
+        raise HTTPException(status_code=500, detail="Could not create company account. Please try again.")
+
+    return {
+        "profile": {
+            "id": admin_user_id,
+            "full_name": adm_name,
+            "role": "admin",
+            "company_id": code,
+            "company_name": comp_name,
+            "department": "Executive",
+            "employee_id_code": "ADM-001",
+        },
+        "company": {
+            "id": code,
+            "name": comp_name,
+            "domain": clean_domain,
+            "currency": currency or "INR",
+        },
+    }
+
+
+@router.post("/auth/company/onboard")
+async def onboard_company(
+    company_name: str = Body(..., embed=True),
+    company_code: Optional[str] = Body(None, embed=True),
+    domain: Optional[str] = Body(None, embed=True),
+    gstin: Optional[str] = Body(None, embed=True),
+    currency: str = Body("INR", embed=True),
+    admin_full_name: Optional[str] = Body(None, embed=True),
+    policy_text: Optional[str] = Body(None, embed=True),
+    policy_file_name: Optional[str] = Body(None, embed=True),
+    policies: Optional[Dict[str, Any]] = Body(None, embed=True),
+    finance_emails: Optional[List[str]] = Body(None, embed=True),
+    manager_emails: Optional[List[str]] = Body(None, embed=True),
+    roster: Optional[List[Dict[str, Any]]] = Body(None, embed=True),
+    user: AuthUser = Depends(get_current_user),
+):
+    """Provision a new company workspace for an already-authenticated Clerk user."""
+    comp_name = str(company_name or "").strip()
+    if not comp_name:
+        raise HTTPException(status_code=400, detail="Company name is required.")
+
+    code = _slugify(company_code or comp_name)
+    if len(code) < 2:
+        raise HTTPException(status_code=400, detail="Company code must be at least 2 characters.")
+
+    adm_name = str(admin_full_name or user.full_name or user.email.split("@")[0]).strip()
+    provisioned = await _provision_company_records(
+        comp_name=comp_name,
+        code=code,
+        domain=domain,
+        gstin=gstin,
+        currency=currency,
+        adm_name=adm_name,
+        adm_email=user.email.strip().lower(),
+        admin_user_id=user.id,
+        pw_hash=None,
+        security_question=None,
+        ans_hash=None,
+        policy_text=policy_text,
+        policy_file_name=policy_file_name,
+        policies=policies,
+        finance_emails=finance_emails,
+        manager_emails=manager_emails,
+        roster=roster,
+        create_user_row=False,
+    )
+    invalidate_profile(user.id)
+    principal = Principal(user, provisioned["profile"])
+    return {
+        "success": True,
+        "user": {"id": user.id, "email": user.email},
+        "profile": provisioned["profile"],
+        "company": provisioned["company"],
+        "capabilities": principal.capabilities(),
+    }
+
+
 @router.post("/auth/company/register")
 async def register_company(
     company_name: str = Body(..., embed=True),
@@ -199,238 +546,28 @@ async def register_company(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    pool = get_pool()
     admin_user_id = str(uuid.uuid4())
     pw_hash = bcrypt.hashpw(admin_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-    now_dt = datetime.utcnow()
-
-    # Policy settings extraction
-    pol = policies or {}
-    auto_approval_limit = float(pol.get("auto_approval_limit") or 2000)
-    receipt_mandatory_limit = float(pol.get("receipt_mandatory_limit") or 500)
-    mileage_rate_inr = float(pol.get("mileage_rate_inr") or 12)
-    submission_window_days = int(pol.get("submission_window_days") or 30)
-    categories = pol.get("categories") or [
-        "Travel", "Lodging", "Meals", "Software", "Equipment", "Office Supplies"
-    ]
-
-    clean_settings = {
-        "auto_approval_limit": auto_approval_limit,
-        "receipt_mandatory_limit": receipt_mandatory_limit,
-        "mileage_rate_inr": mileage_rate_inr,
-        "submission_window_days": submission_window_days,
-        "categories": categories,
-    }
-
-    try:
-        with pool.connection() as conn:
-            with conn.cursor() as cur:
-                # 1. Ensure company doesn't already exist
-                cur.execute("SELECT id FROM public.companies WHERE id = %s", (code,))
-                if cur.fetchone():
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"A company with code '{code}' already exists. Please choose a different company code.",
-                    )
-
-                # 2. Ensure admin email doesn't already exist
-                cur.execute("SELECT id FROM public.users WHERE email = %s", (adm_email,))
-                if cur.fetchone():
-                    raise HTTPException(
-                        status_code=409,
-                        detail="An account with that email already exists. Please sign in.",
-                    )
-
-                # 3. Insert Admin user first
-                cur.execute(
-                    "INSERT INTO public.users (id, email, password_hash, must_set_password, created_at) VALUES (%s, %s, %s, false, %s)",
-                    (admin_user_id, adm_email, pw_hash, now_dt),
-                )
-
-                # 4. Insert into companies
-                clean_domain = str(domain or "").strip().lower() or None
-                clean_gstin = str(gstin or "").strip().upper() or None
-                cur.execute(
-                    """
-                    INSERT INTO public.companies (id, name, domain, gstin, currency, created_by, settings, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (code, comp_name, clean_domain, clean_gstin, currency or "INR", admin_user_id, json.dumps(clean_settings), now_dt, now_dt),
-                )
-
-                # 5. Insert Admin profile (Role = admin)
-                cur.execute(
-                    """
-                    INSERT INTO public.profiles (
-                        id, full_name, role, company_id, company_name,
-                        security_question, security_answer_hash, security_set_at,
-                        department, employee_id_code, created_at, updated_at
-                    ) VALUES (%s, %s, 'admin', %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING *
-                    """,
-                    (
-                        admin_user_id,
-                        adm_name,
-                        code,
-                        comp_name,
-                        security_question,
-                        ans_hash,
-                        now_dt,
-                        "Executive",
-                        "ADM-001",
-                        now_dt,
-                        now_dt,
-                    ),
-                )
-
-                # Add Admin to company_roster as well
-                cur.execute(
-                    """
-                    INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status, user_id)
-                    VALUES (%s, %s, %s, %s, 'admin', 'Executive', 'active', %s)
-                    ON CONFLICT (company_id, email) DO NOTHING
-                    """,
-                    (code, "ADM-001", adm_email, adm_name, admin_user_id),
-                )
-
-                # 6. Policy Version & Rules
-                version_id = str(uuid.uuid4())
-                cur.execute(
-                    """
-                    INSERT INTO public.policy_versions (id, company_id, version, status, activated_at, created_at)
-                    VALUES (%s, %s, 1, 'active', %s, %s)
-                    """,
-                    (version_id, code, now_dt, now_dt),
-                )
-
-                cur.execute(
-                    """
-                    INSERT INTO public.policy_rules (policy_version_id, rule_key, rule, source_clause, review_status)
-                    VALUES 
-                    (%s, 'max_single_expense_auto_approve', %s, 'Company Onboarding Configuration', 'approved'),
-                    (%s, 'receipt_mandatory_threshold', %s, 'Company Onboarding Configuration', 'approved'),
-                    (%s, 'mileage_rate', %s, 'Company Onboarding Configuration', 'approved')
-                    """,
-                    (
-                        version_id, json.dumps({"max_amount": auto_approval_limit}),
-                        version_id, json.dumps({"min_amount": receipt_mandatory_limit}),
-                        version_id, json.dumps({"rate_per_km": mileage_rate_inr}),
-                    ),
-                )
-
-                # 7. Approval Matrix Rules for this company
-                cur.execute(
-                    """
-                    INSERT INTO public.approval_rules (company_id, min_amount, max_amount, risk_band, steps)
-                    VALUES
-                      (%s, 0, %s, 'Low', '["auto"]'::jsonb),
-                      (%s, 0, %s, 'Medium', '["manager"]'::jsonb),
-                      (%s, 0, %s, 'High', '["manager", "finance"]'::jsonb),
-                      (%s, %s, 10000, 'Low', '["manager"]'::jsonb),
-                      (%s, %s, 10000, 'Medium', '["manager"]'::jsonb),
-                      (%s, %s, 10000, 'High', '["manager", "finance"]'::jsonb),
-                      (%s, 10000, 50000, 'Low', '["manager", "finance"]'::jsonb),
-                      (%s, 10000, 50000, 'Medium', '["manager", "finance"]'::jsonb),
-                      (%s, 10000, 50000, 'High', '["manager", "finance"]'::jsonb),
-                      (%s, 50000, null, 'Low', '["manager", "finance", "senior_mgmt"]'::jsonb),
-                      (%s, 50000, null, 'Medium', '["manager", "finance", "senior_mgmt"]'::jsonb),
-                      (%s, 50000, null, 'High', '["manager", "finance", "senior_mgmt"]'::jsonb)
-                    """,
-                    (
-                        code, auto_approval_limit,
-                        code, auto_approval_limit,
-                        code, auto_approval_limit,
-                        code, auto_approval_limit,
-                        code, auto_approval_limit,
-                        code, auto_approval_limit,
-                        code,
-                        code,
-                        code,
-                        code,
-                        code,
-                        code,
-                    ),
-                )
-
-                # 8. Seed Key Personnel (Finance emails)
-                for f_email in (finance_emails or []):
-                    cl_f = str(f_email or "").strip().lower()
-                    if cl_f and "@" in cl_f and cl_f != adm_email:
-                        cur.execute(
-                            """
-                            INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status)
-                            VALUES (%s, %s, %s, %s, 'finance', 'Finance & Accounts', 'invited')
-                            ON CONFLICT (company_id, email) DO NOTHING
-                            """,
-                            (code, f"FIN-{code[:3].upper()}-01", cl_f, cl_f.split("@")[0].title()),
-                        )
-
-                # 9. Seed Key Personnel (Manager emails)
-                for m_email in (manager_emails or []):
-                    cl_m = str(m_email or "").strip().lower()
-                    if cl_m and "@" in cl_m and cl_m != adm_email:
-                        cur.execute(
-                            """
-                            INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status)
-                            VALUES (%s, %s, %s, %s, 'manager', 'Operations', 'invited')
-                            ON CONFLICT (company_id, email) DO NOTHING
-                            """,
-                            (code, f"MGR-{code[:3].upper()}-01", cl_m, cl_m.split("@")[0].title()),
-                        )
-
-                # 10. Seed Bulk Roster (if uploaded in wizard)
-                for r_item in (roster or []):
-                    r_email = str(r_item.get("email") or "").strip().lower()
-                    if r_email and "@" in r_email and r_email != adm_email:
-                        cur.execute(
-                            """
-                            INSERT INTO public.company_roster (
-                                company_id, employee_id_code, email, full_name, role, department, status, temp_password
-                            ) VALUES (%s, %s, %s, %s, %s, %s, 'active', %s)
-                            ON CONFLICT (company_id, email) DO UPDATE
-                            SET employee_id_code = EXCLUDED.employee_id_code,
-                                full_name = EXCLUDED.full_name,
-                                role = EXCLUDED.role,
-                                department = EXCLUDED.department,
-                                temp_password = EXCLUDED.temp_password
-                            """,
-                            (
-                                code,
-                                r_item.get("employee_id_code") or f"EMP-{code[:3].upper()}",
-                                r_email,
-                                r_item.get("full_name") or r_email.split("@")[0].title(),
-                                r_item.get("role") or "employee",
-                                r_item.get("department") or "General",
-                                r_item.get("temp_password"),
-                            ),
-                        )
-
-                # 11. Ingest Company Policy Document (Uploaded by user or Standard B2B Policy)
-                effective_policy_text = str(policy_text or "").strip() or STANDARD_B2B_POLICY_TEXT
-                effective_file_name = str(policy_file_name or "").strip() or "Corporate_Expense_Policy.txt"
-                cur.execute(
-                    """
-                    INSERT INTO public.policies (company_id, policy_text, file_name, uploaded_at, version)
-                    VALUES (%s, %s, %s, %s, 1)
-                    ON CONFLICT (company_id) DO UPDATE 
-                    SET policy_text = EXCLUDED.policy_text, file_name = EXCLUDED.file_name, uploaded_at = EXCLUDED.uploaded_at, version = 1
-                    """,
-                    (code, effective_policy_text, effective_file_name, now_dt),
-                )
-
-                conn.commit()
-
-        # Cache in memory and embed vector chunks
-        _policy_cache.set(str(code), effective_policy_text)
-        try:
-            await ingest_policy_chunks(code, effective_policy_text, 1)
-        except Exception:
-            logger.exception("Initial policy chunk ingestion failed for %s", code)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Company registration failed for %s: %s", code, e)
-        raise HTTPException(status_code=500, detail="Could not create company account. Please try again.")
+    provisioned = await _provision_company_records(
+        comp_name=comp_name,
+        code=code,
+        domain=domain,
+        gstin=gstin,
+        currency=currency,
+        adm_name=adm_name,
+        adm_email=adm_email,
+        admin_user_id=admin_user_id,
+        pw_hash=pw_hash,
+        security_question=security_question,
+        ans_hash=ans_hash,
+        policy_text=policy_text,
+        policy_file_name=policy_file_name,
+        policies=policies,
+        finance_emails=finance_emails,
+        manager_emails=manager_emails,
+        roster=roster,
+        create_user_row=True,
+    )
 
     token = _create_token(admin_user_id, adm_email)
     return {
@@ -438,21 +575,131 @@ async def register_company(
         "access_token": token,
         "token_type": "bearer",
         "user": {"id": admin_user_id, "email": adm_email},
-        "profile": {
-            "id": admin_user_id,
-            "full_name": adm_name,
-            "role": "admin",
-            "company_id": code,
-            "company_name": comp_name,
-            "department": "Executive",
-            "employee_id_code": "ADM-001",
-        },
-        "company": {
-            "id": code,
-            "name": comp_name,
-            "domain": clean_domain,
-            "currency": currency or "INR",
-        },
+        "profile": provisioned["profile"],
+        "company": provisioned["company"],
+    }
+
+
+@router.post("/auth/employee/join")
+def join_company_as_employee(
+    company_id: str = Body(..., embed=True),
+    full_name: Optional[str] = Body(None, embed=True),
+    user: AuthUser = Depends(get_current_user),
+):
+    """Attach an authenticated Clerk user to an existing company via verified roster or domain match."""
+    comp_code = _slugify(company_id)
+    if not comp_code:
+        raise HTTPException(status_code=400, detail="Company code is required.")
+
+    email = user.email.strip().lower()
+    pool = get_pool()
+    now_dt = datetime.utcnow()
+
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT company_id FROM public.profiles WHERE id = %s", (user.id,))
+            if cur.fetchone():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Your account is already linked to a company workspace.",
+                )
+
+            cur.execute("SELECT id, name, domain FROM public.companies WHERE id = %s", (comp_code,))
+            comp_row = cur.fetchone()
+            if not comp_row:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Company with code '{comp_code}' was not found. Check your company code or ask your administrator.",
+                )
+
+            comp_name = comp_row["name"]
+            comp_domain = str(comp_row.get("domain") or "").strip().lower()
+
+            cur.execute(
+                """
+                SELECT id, employee_id_code, full_name, role, department, status
+                FROM public.company_roster
+                WHERE company_id = %s AND lower(email) = %s
+                """,
+                (comp_code, email),
+            )
+            roster_match = cur.fetchone()
+            if roster_match and roster_match.get("status") == "deactivated":
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Your access to {comp_name} has been deactivated. Contact your company administrator.",
+                )
+
+            email_domain = email.split("@")[-1].strip().lower()
+            domain_match = bool(not roster_match and comp_domain and email_domain == comp_domain)
+
+            if not roster_match and not domain_match:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Your email '{email}' is not listed in the verified employee directory for {comp_name}. Ask your company administrator to add you to the roster.",
+                )
+
+            assigned_role = "employee"
+            department = "General"
+            emp_code = None
+            resolved_name = str(full_name or user.full_name or "").strip()
+
+            if roster_match:
+                assigned_role = str(roster_match.get("role") or "employee").strip().lower()
+                department = roster_match.get("department") or "General"
+                emp_code = roster_match.get("employee_id_code")
+                if not resolved_name:
+                    resolved_name = roster_match.get("full_name") or email.split("@")[0].title()
+            elif not resolved_name:
+                resolved_name = email.split("@")[0].title()
+
+            cur.execute(
+                """
+                INSERT INTO public.profiles (
+                    id, full_name, role, company_id, company_name,
+                    department, employee_id_code, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    user.id,
+                    resolved_name,
+                    assigned_role,
+                    comp_code,
+                    comp_name,
+                    department,
+                    emp_code,
+                    now_dt,
+                    now_dt,
+                ),
+            )
+            profile = cur.fetchone()
+
+            if roster_match:
+                cur.execute(
+                    "UPDATE public.company_roster SET user_id = %s, status = 'active' WHERE id = %s",
+                    (user.id, roster_match["id"]),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO public.company_roster (company_id, employee_id_code, email, full_name, role, department, status, user_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, 'active', %s)
+                    ON CONFLICT (company_id, email) DO UPDATE SET user_id = EXCLUDED.user_id, status = 'active'
+                    """,
+                    (comp_code, emp_code, email, resolved_name, assigned_role, department, user.id),
+                )
+
+            conn.commit()
+
+    invalidate_profile(user.id)
+    principal = Principal(user, profile)
+    return {
+        "success": True,
+        "auto_approved": True,
+        "user": {"id": user.id, "email": email},
+        "profile": profile,
+        "capabilities": principal.capabilities(),
     }
 
 
@@ -716,6 +963,7 @@ def set_initial_password(
                 emp_code = existing_user.get("employee_id_code") or (roster_item.get("employee_id_code") if roster_item else None)
             else:
                 # User exists in roster but not yet in users
+                assert roster_item is not None
                 user_id = str(uuid.uuid4())
                 assigned_role = roster_item.get("role") or "employee"
                 full_name = roster_item.get("full_name") or email.split("@")[0].title()
@@ -942,10 +1190,34 @@ def login(
 
 
 @router.get("/auth/me")
-def get_me(principal: Principal = Depends(get_principal)):
-    """Return the currently authenticated user and profile."""
+def get_me(user: AuthUser = Depends(get_current_user)):
+    """Return the currently authenticated user, profile, or onboarding status."""
+    pool = get_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, full_name, role, company_id, company_name, department, employee_id_code
+                FROM public.profiles
+                WHERE id = %s
+                LIMIT 1
+                """,
+                (user.id,),
+            )
+            profile = cur.fetchone()
+
+    if not profile:
+        return {
+            "needs_onboarding": True,
+            "user": {"id": user.id, "email": user.email, "full_name": user.full_name},
+            "profile": None,
+            "capabilities": {},
+        }
+
+    principal = Principal(user, profile)
     return {
-        "user": {"id": principal.id, "email": principal.user.email},
+        "needs_onboarding": False,
+        "user": {"id": principal.id, "email": principal.user.email, "full_name": profile.get("full_name")},
         "profile": principal.profile,
         "capabilities": principal.capabilities(),
     }

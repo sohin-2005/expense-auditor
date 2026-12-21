@@ -1,7 +1,8 @@
-import { useState, useEffect, lazy, Suspense } from "react"
+import { useAuth, useUser } from "@clerk/react"
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from "react"
 import axios from "axios"
-import { getToken as getStoredToken, getUser as getStoredUser, getProfile as getStoredProfile, saveSession, clearSession, fetchMe, logout } from "./lib/auth"
-import { API, API_TIMEOUT_MS, API_CONFIG_ERROR, getToken, rememberSession, SPLASH_FLOOR_MS } from "./lib/api"
+import { API, API_TIMEOUT_MS, API_CONFIG_ERROR, getToken } from "./lib/api"
+import { parsePathname, getRoutePath, getRouteTitle, setAuthIntent, isPublicPortalPath } from "./lib/router"
 import { THEME, BRAND_NAME, BRAND_LOGO } from "./theme/tokens"
 import { useIsMobile } from "./lib/useIsMobile"
 import { WifiOff } from "lucide-react"
@@ -10,6 +11,7 @@ import { WifiOff } from "lucide-react"
 // sees, and Sidebar is on screen for every signed-in one, so code-splitting
 // either would only add a blank frame.
 import AuthPage from "./pages/AuthPage"
+import OnboardingGate from "./pages/OnboardingGate"
 import Sidebar from "./pages/Sidebar"
 
 // Lazy: one chunk per route.
@@ -41,22 +43,25 @@ function RouteFallback() {
 
 export default function App() {
   const isMobile = useIsMobile(900)
-  const [session, setSession] = useState(() => {
-    const token = getStoredToken()
-    const user = getStoredUser()
-    return token ? { access_token: token, user } : null
+  const initialRoute = parsePathname(typeof window !== "undefined" ? window.location.pathname : "")
+  const { isLoaded, isSignedIn, userId, signOut } = useAuth()
+  const { user: clerkUser } = useUser()
+  const [session, setSession] = useState(null)
+  const [profile, setProfile] = useState(null)
+  const [needsOnboarding, setNeedsOnboarding] = useState(false)
+  const [onboardingUser, setOnboardingUser] = useState(null)
+  const [authError, setAuthError] = useState("")
+  const [page, setPage] = useState(() => initialRoute.page)
+  const [currentClaim, setCurrentClaim] = useState(() => {
+    try { return window.history?.state?.claim || null } catch { return null }
   })
-  const [profile, setProfile] = useState(() => getStoredProfile())
-  const [page, setPage] = useState("dashboard")
-  const [currentClaim, setCurrentClaim] = useState(null)
-  const [loading, setLoading] = useState(() => !getStoredToken())
+  const currentClaimRef = useRef(currentClaim)
+  const mainContentRef = useRef(null)
+  const [loading, setLoading] = useState(true)
   const [apiError, setApiError] = useState("")
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  // What the SERVER says this caller may do. The UI used to derive its
-  // navigation from profile.role read straight from Supabase in the browser,
-  // which meant client and server each held their own opinion about what a
-  // role could reach. This is the server's answer, and the only one the nav
-  // renders from — every endpoint still enforces independently.
+  // What the SERVER says this caller may do. This is the server's answer from
+  // /auth/me or /me, and the only one the nav renders from — every endpoint still enforces independently.
   const [capabilities, setCapabilities] = useState({})
 
   useEffect(() => {
@@ -126,39 +131,50 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false
-    const initAuth = async () => {
-      const token = getStoredToken()
-      if (!token) {
-        setLoading(false)
-        return
-      }
-      rememberSession({ access_token: token })
+    setSession(null)
+    setProfile(null)
+    setNeedsOnboarding(false)
+    setOnboardingUser(null)
+    setAuthError("")
+    setLoading(true)
+    if (!isLoaded) return
+    if (!isSignedIn) { setLoading(false); return }
+    async function loadProfile() {
       try {
-        const data = await fetchMe()
-        if (cancelled) return
-        if (data) {
-          setSession({ access_token: token, user: data.user })
-          setProfile(data.profile)
-        } else {
-          setSession(null)
-          setProfile(null)
+        const token = await getToken()
+        const { data } = await axios.get(`${API}/auth/me`, {
+          headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
+        })
+        if (!cancelled) {
+          if (data.needs_onboarding || !data.profile) {
+            setNeedsOnboarding(true)
+            setOnboardingUser(data.user || null)
+            setProfile(null)
+            setCapabilities({})
+            setSession({ user: data.user, clerkId: userId })
+          } else {
+            setNeedsOnboarding(false)
+            setOnboardingUser(null)
+            setProfile(data.profile)
+            if (data.capabilities) setCapabilities(data.capabilities)
+            setSession({ user: data.user, clerkId: userId })
+          }
         }
-      } catch (e) {
-        if (cancelled) return
-        if (e.response?.status === 401) {
-          setSession(null)
-          setProfile(null)
-        }
+      } catch {
+        if (!cancelled) setAuthError("Your Audixa profile could not be loaded.")
       } finally {
         if (!cancelled) setLoading(false)
       }
     }
-    initAuth()
+    loadProfile()
     return () => { cancelled = true }
-  }, [])
+  }, [isLoaded, isSignedIn, userId])
 
   useEffect(() => {
-    if (!session) { setCapabilities({}); return }
+    if (!session || needsOnboarding || !profile) {
+      if (!session || needsOnboarding) setCapabilities({})
+      return
+    }
     let cancelled = false
     const loadCapabilities = async () => {
       try {
@@ -173,14 +189,163 @@ export default function App() {
     }
     loadCapabilities()
     return () => { cancelled = true }
-  }, [session?.user?.id])
+  }, [session?.user?.id, needsOnboarding, profile?.id])
+
+  const handleSetCurrentClaim = useCallback((claim) => {
+    currentClaimRef.current = claim
+    setCurrentClaim(claim)
+  }, [])
+
+  // Push new page to browser history so trackpad back swipe and back/forward buttons work
+  const navigate = useCallback((nextPage, extra = {}) => {
+    let targetClaim = currentClaimRef.current
+    if (extra && typeof extra === "object") {
+      if (extra.id) {
+        targetClaim = extra
+      } else if (extra.claim) {
+        targetClaim = extra.claim
+      }
+    }
+
+    const claimId = nextPage === "claimDetail" ? (targetClaim?.id || extra?.claimId) : null
+    const targetPath = getRoutePath(nextPage, claimId)
+    const currentPath = window.location.pathname
+
+    if (nextPage === "claimDetail" && targetClaim) {
+      currentClaimRef.current = targetClaim
+      setCurrentClaim(targetClaim)
+    }
+
+    const shouldReplace = Boolean(extra?.replace || (currentPath === targetPath && page === nextPage))
+    const stateData = {
+      page: nextPage,
+      claimId: claimId || null,
+      claim: targetClaim || null,
+    }
+
+    if (shouldReplace) {
+      window.history.replaceState(stateData, "", targetPath)
+    } else {
+      window.history.pushState(stateData, "", targetPath)
+    }
+
+    setPage(nextPage)
+    document.title = getRouteTitle(nextPage, targetClaim)
+
+    if (mainContentRef.current) {
+      mainContentRef.current.scrollTop = 0
+    }
+  }, [page])
+
+  // Native browser back/forward and trackpad left/right swipe handler (signed-in shell)
+  useEffect(() => {
+    if (!isSignedIn || needsOnboarding || !profile) return
+    const handlePopState = async (event) => {
+      const route = parsePathname(window.location.pathname)
+      const state = event.state || {}
+      const targetPage = state.page || route.page || "dashboard"
+      const claimId = state.claimId || route.claimId
+
+      setPage(targetPage)
+
+      if (targetPage === "claimDetail") {
+        if (state.claim) {
+          currentClaimRef.current = state.claim
+          setCurrentClaim(state.claim)
+          document.title = getRouteTitle(targetPage, state.claim)
+        } else if (claimId) {
+          try {
+            const token = await getToken()
+            if (token) {
+              const r = await axios.get(`${API}/claims/${claimId}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                timeout: API_TIMEOUT_MS,
+              })
+              const loadedClaim = r.data?.claim || r.data
+              if (loadedClaim) {
+                currentClaimRef.current = loadedClaim
+                setCurrentClaim(loadedClaim)
+                document.title = getRouteTitle(targetPage, loadedClaim)
+              }
+            }
+          } catch (e) {
+            console.error("Could not load claim from URL:", e)
+          }
+        }
+      } else {
+        document.title = getRouteTitle(targetPage)
+      }
+
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTop = 0
+      }
+    }
+
+    window.addEventListener("popstate", handlePopState)
+    return () => window.removeEventListener("popstate", handlePopState)
+  }, [isSignedIn, needsOnboarding, profile])
+
+  // Initialize browser history entry once signed in and onboarded
+  useEffect(() => {
+    if (!isLoaded || !isSignedIn || needsOnboarding || !profile) return
+    const isPublicPortal = isPublicPortalPath(window.location.pathname)
+    const route = parsePathname(isPublicPortal ? "/dashboard" : window.location.pathname)
+    const canonicalPath = getRoutePath(route.page, route.claimId)
+    const targetPath = isPublicPortal ? canonicalPath : window.location.pathname
+
+    window.history.replaceState({
+      page: route.page,
+      claimId: route.claimId || null,
+      claim: currentClaimRef.current || null,
+    }, "", targetPath)
+
+    setPage(route.page)
+    document.title = getRouteTitle(route.page, currentClaimRef.current)
+
+    if (route.page === "claimDetail" && route.claimId && !currentClaimRef.current) {
+      (async () => {
+        try {
+          const token = await getToken()
+          if (token) {
+            const r = await axios.get(`${API}/claims/${route.claimId}`, {
+              headers: { Authorization: `Bearer ${token}` },
+              timeout: API_TIMEOUT_MS,
+            })
+            const loadedClaim = r.data?.claim || r.data
+            if (loadedClaim) {
+              currentClaimRef.current = loadedClaim
+              setCurrentClaim(loadedClaim)
+              document.title = getRouteTitle("claimDetail", loadedClaim)
+            }
+          }
+        } catch (err) {
+          console.error("Failed to load initial claim from URL:", err)
+        }
+      })()
+    }
+  }, [isLoaded, isSignedIn, needsOnboarding, profile?.id])
+
+  const handleOnboardingComplete = (data) => {
+    const nextProfile = data?.profile || null
+    const nextUser = data?.user || onboardingUser || session?.user
+    setNeedsOnboarding(false)
+    setOnboardingUser(null)
+    setProfile(nextProfile)
+    if (data?.capabilities) setCapabilities(data.capabilities)
+    setSession({ user: nextUser, clerkId: userId })
+    setAuthIntent(null)
+    navigate("dashboard", { replace: true })
+  }
 
   const handleLogout = () => {
-    logout()
+    setAuthIntent(null)
+    signOut({ redirectUrl: "/" })
     setSession(null)
     setProfile(null)
-    setPage("dashboard")
-    rememberSession(null)
+    setNeedsOnboarding(false)
+    setOnboardingUser(null)
+    currentClaimRef.current = null
+    setCurrentClaim(null)
   }
 
   if (loading) return (
@@ -219,18 +384,23 @@ export default function App() {
     </div>
   )
 
-  if (!session) return (
+  if (authError && isSignedIn) return <div role="alert">{authError} <button onClick={() => location.reload()}>Retry</button> <button onClick={handleLogout}>Sign out</button></div>
+  if (!isSignedIn || session?.clerkId !== userId) return (
     <div>
       {apiBanner}
-      <AuthPage onAuth={(user, sess, prof) => {
-        setSession(sess)
-        setProfile(prof)
-        const role = String(prof?.role || "").toLowerCase()
-        if (role === "admin") setPage("people")
-        else if (role === "finance") setPage("settlement")
-        else if (role === "manager") setPage("approvals")
-        else setPage("dashboard")
-      }} />
+      <AuthPage />
+    </div>
+  )
+
+  if (needsOnboarding || !profile) return (
+    <div>
+      {apiBanner}
+      <OnboardingGate
+        authUser={onboardingUser || session?.user}
+        clerkUser={clerkUser}
+        onSignOut={handleLogout}
+        onComplete={handleOnboardingComplete}
+      />
     </div>
   )
 
@@ -239,7 +409,7 @@ export default function App() {
       {!isMobile && (
         <Sidebar
           page={page}
-          setPage={(p) => { setPage(p) }}
+          setPage={navigate}
           profile={profile}
           capabilities={capabilities}
           onLogout={handleLogout}
@@ -256,7 +426,7 @@ export default function App() {
       {isMobile && mobileNavOpen && (
         <Sidebar
           page={page}
-          setPage={(p) => { setPage(p) }}
+          setPage={navigate}
           profile={profile}
           capabilities={capabilities}
           onLogout={handleLogout}
@@ -266,7 +436,7 @@ export default function App() {
         />
       )}
 
-      <div style={{ flex: 1, overflowY: "auto", width: "100%" }}>
+      <div ref={mainContentRef} style={{ flex: 1, overflowY: "auto", width: "100%" }}>
         {apiBanner}
         {isMobile && (
           <div style={{ position: "sticky", top: 0, zIndex: 800, background: THEME.bg, borderBottom: `1px solid ${THEME.border}`, padding: "10px 12px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -288,25 +458,29 @@ export default function App() {
         <Suspense fallback={<RouteFallback />}>
           {page === "dashboard" && (
             capabilities.manage_users
-              ? <AdminDashboard profile={profile} setPage={setPage} isMobile={isMobile} />
+              ? <AdminDashboard profile={profile} setPage={navigate} isMobile={isMobile} />
               : capabilities.approve_claims && !capabilities.submit_expenses
-                ? <FinanceDashboard profile={profile} capabilities={capabilities} setPage={setPage} />
-                : <Dashboard profile={profile} setPage={setPage} setCurrent={setCurrentClaim} isMobile={isMobile} />
+                ? <FinanceDashboard profile={profile} capabilities={capabilities} setPage={navigate} />
+                : <Dashboard profile={profile} setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />
           )}
-          {page === "notifications" && <NotificationsPage setPage={setPage} setCurrent={setCurrentClaim} isMobile={isMobile} />}
+          {page === "notifications" && <NotificationsPage setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />}
           {page === "tripPlanner"  && <TripPlannerPage profile={profile} isMobile={isMobile} />}
-          {page === "claims"       && <ClaimsPage profile={profile} setPage={setPage} setCurrent={setCurrentClaim} isMobile={isMobile} />}
-          {page === "submitExpense" && <SubmitExpensePage profile={profile} setPage={setPage} setCurrent={setCurrentClaim} />}
-          {page === "claimDetail"  && currentClaim && <ClaimDetail claim={currentClaim} setPage={setPage} profile={profile} isMobile={isMobile} />}
-          {page === "expenses"     && <AvailableExpensesPage setPage={setPage} isMobile={isMobile} />}
+          {page === "claims"       && <ClaimsPage profile={profile} setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />}
+          {page === "submitExpense" && <SubmitExpensePage profile={profile} setPage={navigate} setCurrent={handleSetCurrentClaim} />}
+          {page === "claimDetail"  && (
+            currentClaim
+              ? <ClaimDetail claim={currentClaim} setPage={navigate} profile={profile} isMobile={isMobile} />
+              : <div style={{ padding: 60, textAlign: "center", color: THEME.textMuted, fontSize: 13 }}>Loading claim…</div>
+          )}
+          {page === "expenses"     && <AvailableExpensesPage setPage={navigate} isMobile={isMobile} />}
           {page === "analytics"    && <AnalyticsPage profile={profile} capabilities={capabilities} isMobile={isMobile} />}
           {page === "approvals"    && <ApprovalsPage />}
-          {page === "finance"      && <FinanceDashboard profile={profile} capabilities={capabilities} setPage={setPage} />}
+          {page === "finance"      && <FinanceDashboard profile={profile} capabilities={capabilities} setPage={navigate} />}
           {page === "settlement"   && <SettlementPage profile={profile} capabilities={capabilities} />}
           {page === "policy"       && <PolicyPage session={session} profile={profile} capabilities={capabilities} />}
           {page === "people"       && <PeoplePage profile={profile} />}
           {page === "system"       && <SystemPage />}
-          {page === "mileage"      && <MileagePage profile={profile} setPage={setPage} />}
+          {page === "mileage"      && <MileagePage profile={profile} capabilities={capabilities} setPage={navigate} />}
           {page === "profile"      && <ProfilePage onProfileUpdate={setProfile} isMobile={isMobile} />}
 
         </Suspense>

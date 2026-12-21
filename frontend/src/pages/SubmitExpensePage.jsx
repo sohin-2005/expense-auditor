@@ -9,6 +9,7 @@ function SubmitExpensePage({ profile, setPage, setCurrent }) {
   const [preview, setPreview] = useState(null)
   const [purpose, setPurpose] = useState("")
   const [result, setResult] = useState(null)
+  const [targetClaim, setTargetClaim] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
 
@@ -17,6 +18,7 @@ function SubmitExpensePage({ profile, setPage, setCurrent }) {
     if (!f) return
     setFile(f)
     setResult(null)
+    setTargetClaim(null)
     setError("")
     if ((f.type || "").includes("pdf")) {
       setPreview(null)
@@ -58,11 +60,7 @@ function SubmitExpensePage({ profile, setPage, setCurrent }) {
         headers: { Authorization: `Bearer ${token}` }
       })
       setResult(res.data.data)
-
-      if (createdClaim?.id) {
-        setCurrent(createdClaim)
-        setPage("claimDetail")
-      }
+      setTargetClaim(createdClaim)
     } catch (e) {
       setError(e.response?.data?.detail || e.message)
     }
@@ -168,6 +166,21 @@ function SubmitExpensePage({ profile, setPage, setCurrent }) {
                 <div style={{ fontSize: 13, color: "#1e40af" }}>{result.policy_snippet || "—"}</div>
               </div>
             </div>
+          </div>
+
+          <div style={{ padding: "14px 18px", borderTop: "1px solid #f3f4f6", display: "flex", justifyContent: "flex-end", background: "#f8fafc" }}>
+            <button
+              onClick={() => {
+                if (targetClaim?.id) setCurrent(targetClaim)
+                setPage("claimDetail")
+              }}
+              style={{
+                padding: "9px 22px", background: "#1d4ed8", color: "white",
+                border: "none", borderRadius: 6, fontSize: 13, fontWeight: 600, cursor: "pointer"
+              }}
+            >
+              Proceed to Claim & Review Expenses →
+            </button>
           </div>
         </div>
       )}

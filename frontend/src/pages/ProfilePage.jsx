@@ -1,3 +1,4 @@
+import { useClerk } from "@clerk/react"
 import { useState, useEffect, useRef } from "react"
 import axios from "axios"
 import { Camera, KeyRound, ShieldQuestion, Save, Building2 } from "lucide-react"
@@ -16,12 +17,7 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
   const fileRef = useRef(null)
   const [uploading, setUploading] = useState(false)
 
-  const [pw, setPw] = useState({ current_password: "", new_password: "", confirm: "" })
-  const [pwBusy, setPwBusy] = useState(false)
-
-  const [questions, setQuestions] = useState([])
-  const [sec, setSec] = useState({ question: "", answer: "", current_password: "" })
-  const [secBusy, setSecBusy] = useState(false)
+  const clerk = useClerk()
 
   const auth = async () => ({ Authorization: `Bearer ${await getToken()}` })
 
@@ -29,22 +25,10 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
     setLoading(true); setError("")
     try {
       const headers = await auth()
-      const [p, q] = await Promise.allSettled([
-        axios.get(`${API}/profile`, { headers, timeout: API_TIMEOUT_MS }),
-        axios.get(`${API}/auth/security-questions`, { timeout: API_TIMEOUT_MS }),
-      ])
-      if (p.status === "fulfilled") {
-        const d = p.value.data
-        setProfile(d)
-        setForm({
-          full_name: d.full_name || "", phone: d.phone || "",
-          job_title: d.job_title || "", company_name: d.company_name || "",
-        })
-        setSec(s => ({ ...s, question: d.security_question || "" }))
-      } else {
-        setError(p.reason?.response?.data?.detail || "Could not load your profile.")
-      }
-      if (q.status === "fulfilled") setQuestions(q.value.data?.questions || [])
+      const { data } = await axios.get(`${API}/profile`, { headers, timeout: API_TIMEOUT_MS })
+      setProfile(data)
+      setForm({ full_name: data.full_name || "", phone: data.phone || "",
+                job_title: data.job_title || "", company_name: data.company_name || "" })
     } catch (e) {
       setError("Could not load your profile.")
     }
@@ -85,35 +69,6 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
       setError(e.response?.data?.detail || "Could not upload that image.")
     }
     setUploading(false)
-  }
-
-  const changePassword = async () => {
-    if (pw.new_password !== pw.confirm) { setError("The new passwords do not match."); return }
-    setPwBusy(true); setError(""); setFlash("")
-    try {
-      await axios.post(`${API}/profile/password`,
-        { current_password: pw.current_password, new_password: pw.new_password },
-        { headers: await auth(), timeout: API_TIMEOUT_MS })
-      setPw({ current_password: "", new_password: "", confirm: "" })
-      setFlash("Password changed. It applies the next time you sign in.")
-    } catch (e) {
-      setError(e.response?.data?.detail || "Could not change your password.")
-    }
-    setPwBusy(false)
-  }
-
-  const saveSecurity = async () => {
-    setSecBusy(true); setError(""); setFlash("")
-    try {
-      await axios.post(`${API}/profile/security-question`, sec,
-        { headers: await auth(), timeout: API_TIMEOUT_MS })
-      setSec(s => ({ ...s, answer: "", current_password: "" }))
-      setProfile(p => ({ ...p, has_security_question: true, security_question: sec.question }))
-      setFlash("Security question saved. You can use it to reset your password.")
-    } catch (e) {
-      setError(e.response?.data?.detail || "Could not save your security question.")
-    }
-    setSecBusy(false)
   }
 
   const field = { borderRadius: R.sm, padding: "10px 11px", background: THEME.surface }
@@ -206,67 +161,7 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
             </Button>
           </Card>
 
-          {/* ── password ── */}
-          <Card title="Password" style={{ marginBottom: S.lg }}>
-            <div style={{ display: "grid", gap: S.md,
-                          gridTemplateColumns: isMobile ? "1fr" : "repeat(3, 1fr)" }}>
-              <Input label="Current password" type="password" style={field}
-                     value={pw.current_password} autoComplete="current-password"
-                     onChange={e => setPw(p => ({ ...p, current_password: e.target.value }))} />
-              <Input label="New password" type="password" style={field}
-                     value={pw.new_password} autoComplete="new-password"
-                     onChange={e => setPw(p => ({ ...p, new_password: e.target.value }))} />
-              <Input label="Confirm new password" type="password" style={field}
-                     value={pw.confirm} autoComplete="new-password"
-                     onChange={e => setPw(p => ({ ...p, confirm: e.target.value }))} />
-            </div>
-            <div style={{ ...T.small, fontSize: 11, color: THEME.textMuted, marginBottom: S.md }}>
-              At least 8 characters. Your current password is re-checked on the server —
-              a signed-in session proves who you were, not who is at the keyboard now.
-            </div>
-            <Button onClick={changePassword}
-                    disabled={pwBusy || !pw.current_password || !pw.new_password}>
-              <KeyRound size={14} strokeWidth={1.9} />
-              {pwBusy ? "Changing…" : "Change password"}
-            </Button>
-          </Card>
-
-          {/* ── recovery ── */}
-          <Card title="Account recovery">
-            <div style={{ ...T.body, color: THEME.textSecond, marginBottom: S.md }}>
-              {profile?.has_security_question
-                ? "A security question is set. You can use it to reset your password if you are locked out."
-                : "No security question is set, so there is currently no way to recover this account without an administrator."}
-            </div>
-
-            <Select label="Security question" value={sec.question} style={field}
-                    onChange={e => setSec(s => ({ ...s, question: e.target.value }))}>
-              <option value="">Choose a question…</option>
-              {questions.map(q => <option key={q} value={q}>{q}</option>)}
-            </Select>
-
-            <div style={{ display: "grid", gap: S.md,
-                          gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr" }}>
-              <Input label="Your answer" value={sec.answer} style={field}
-                     onChange={e => setSec(s => ({ ...s, answer: e.target.value }))} />
-              <Input label="Confirm with your password" type="password" style={field}
-                     value={sec.current_password} autoComplete="current-password"
-                     onChange={e => setSec(s => ({ ...s, current_password: e.target.value }))} />
-            </div>
-
-            <div style={{ ...T.small, fontSize: 11, color: THEME.textMuted, marginBottom: S.md }}>
-              The answer is hashed before it is stored, exactly like a password — it
-              unlocks a reset, so it is a credential. Case and spacing are ignored when
-              you answer it later.
-            </div>
-
-            <Button onClick={saveSecurity}
-                    disabled={secBusy || !sec.question || !sec.answer || !sec.current_password}>
-              <ShieldQuestion size={14} strokeWidth={1.9} />
-              {secBusy ? "Saving…" : profile?.has_security_question
-                ? "Replace security question" : "Set security question"}
-            </Button>
-          </Card>
+          <Button onClick={() => clerk.openUserProfile()}>Manage sign-in settings</Button>
         </>
       )}
     </div>

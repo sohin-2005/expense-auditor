@@ -3,10 +3,10 @@ FROM node:20-alpine AS build
 
 WORKDIR /app
 COPY package*.json ./
-RUN npm install
+RUN npm ci --no-audit --no-fund
 
 COPY . .
-RUN npm run build
+RUN --mount=type=secret,id=frontend_env,target=/app/.env npm run build
 
 # Production stage
 FROM nginx:alpine

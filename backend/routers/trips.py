@@ -106,7 +106,7 @@ async def generate_trip_plan(payload: dict = Body(...), principal: Principal = D
     food_per_diem = ensure_object(llm_json.get("food_per_diem"))
 
     try:
-        compliance_score = int(float(llm_json.get("compliance_score", 0)))
+        compliance_score = int(float(str(llm_json.get("compliance_score") or 0)))
     except Exception:
         compliance_score = 0
     compliance_score = max(0, min(100, compliance_score))

@@ -95,11 +95,7 @@ function CreateClaimModal({ profile, onClose, onCreate, isMobile = false }) {
       fd.append("claim_id", claim?.id || "")
       const res = await axios.post(`${API}/extract-receipt`, fd, { headers: { Authorization: `Bearer ${token}` } })
       setScanResult(res.data.data)
-
-      // Open the created claim so user can see it immediately in dashboard totals
-      if (claim?.id) {
-        onCreate(claim)
-      }
+      setScanClaim(claim)
     } catch (e) {
       setScanError(e.response?.data?.detail || e.message)
     }
@@ -397,6 +393,27 @@ function CreateClaimModal({ profile, onClose, onCreate, isMobile = false }) {
                         ))}
                       </tbody>
                     </table>
+
+                    {/* Scanned line items */}
+                    {(scanResult.line_items || scanResult.audit?.line_items)?.length > 0 && (
+                      <div style={{ marginBottom: 10, background: "#f9fafb", borderRadius: 6, padding: "8px 10px", border: "1px solid #e5e7eb" }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "#374151", marginBottom: 6, display: "flex", justifyContent: "space-between" }}>
+                          <span>Scanned Items ({(scanResult.line_items || scanResult.audit?.line_items).length})</span>
+                          {scanResult.has_alcohol && (
+                            <span style={{ fontSize: 10, color: "#b91c1c", fontWeight: 700 }}>🍷 Alcohol detected</span>
+                          )}
+                        </div>
+                        <div style={{ maxHeight: 90, overflowY: "auto", fontSize: 11 }}>
+                          {(scanResult.line_items || scanResult.audit?.line_items).map((it, idx) => (
+                            <div key={idx} style={{ display: "flex", justifyContent: "space-between", padding: "2px 0", color: it.is_alcohol ? "#b91c1c" : "#4b5563" }}>
+                              <span>{it.is_alcohol ? "🍷 " : ""}{it.description}</span>
+                              <span style={{ fontWeight: 600 }}>{it.amount != null ? `${scanResult.currency || "USD"} ${it.amount}` : ""}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div style={{ padding: "8px 10px", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 6, marginBottom: 6 }}>
                       <div style={{ fontSize: 10, color: "#92400e", fontWeight: 700, marginBottom: 2 }}>AUDIT REASON</div>
                       <div style={{ fontSize: 12, color: "#78350f" }}>{scanResult.reason || "—"}</div>
@@ -410,13 +427,13 @@ function CreateClaimModal({ profile, onClose, onCreate, isMobile = false }) {
 
                 <div style={{ padding: "14px 16px", borderTop: "1px solid #f3f4f6", display: "flex", justifyContent: "flex-end", gap: 10 }}>
                   <button onClick={onClose} style={{ padding: "8px 18px", background: "white", border: "1px solid #d1d5db", borderRadius: 6, fontSize: 13, cursor: "pointer", color: "#374151" }}>
-                    Cancel
+                    Close
                   </button>
                   <button onClick={handleCreateFromScan} disabled={creating} style={{
                     padding: "8px 18px", background: creating ? "#1d4ed8" : "#1d4ed8",
                     color: "white", border: "none", borderRadius: 6, fontSize: 13, fontWeight: 600, cursor: creating ? "not-allowed" : "pointer"
                   }}>
-                    {creating ? "Creating..." : "Create Claim from Receipt →"}
+                    {creating ? "Processing..." : (scanClaim?.id ? "Proceed to Claim & Review Expenses →" : "Create Claim from Receipt →")}
                   </button>
                 </div>
               </div>

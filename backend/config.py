@@ -3,7 +3,7 @@
 Split out of main.py so a module can read a setting without importing the
 FastAPI app -- which is what made everything depend on everything.
 
-Nothing here performs I/O beyond reading the environment. The Supabase client
+Nothing here performs I/O beyond reading the environment. The database client
 lives in db.py, and the boot-time AI probe below only reads configuration.
 """
 import logging
@@ -44,9 +44,8 @@ BOOT_ERRORS = []
 # rebinding it in the startup hook would leave /health reporting the old one.
 MODEL_WARNINGS = []
 
-# A deployment with neither GEMINI_API_KEY nor GROQ_API_KEY set has zero AI
-# capability -- permanent and operator-fixable, exactly like a missing
-# Supabase credential, so it belongs in BOOT_ERRORS. This is deliberately
+# A deployment with neither GEMINI_API_KEY, GROQ_API_KEY, nor NVIDIA_API_KEY set has zero AI
+# capability -- permanent and operator-fixable, so it belongs in BOOT_ERRORS. This is deliberately
 # narrower than MODEL_WARNINGS (populated below at startup): a transient
 # catalog-read failure must not flip /health to "degraded" on its own, but
 # "no provider configured at all" is known at import time and should.
@@ -61,8 +60,8 @@ try:
     _ai_config = ai_provider.get_config()
     if not _ai_config.text_chain and not _ai_config.vision_chain:
         BOOT_ERRORS.append(
-            "No AI provider configured. Set GEMINI_API_KEY and/or GROQ_API_KEY "
-            "environment variables.")
+            "No AI provider configured. Set GEMINI_API_KEY, GROQ_API_KEY, "
+            "or NVIDIA_API_KEY environment variables.")
 except Exception as e:
     BOOT_ERRORS.append(f"AI provider config failed to load: {e}")
 

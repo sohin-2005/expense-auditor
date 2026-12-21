@@ -252,7 +252,7 @@ def submit_claim(claim_id: str, principal: Principal = Depends(get_principal)):
     """Submit a claim for AI audit and matrix-based routing."""
     claim = load_own_claim(claim_id, principal)
 
-    res = db().table("expenses").select(CLAIM_SYNC_COLUMNS).eq("claim_id", claim_id).execute()
+    res = db().table("expenses").select("*").eq("claim_id", claim_id).execute()
     items = res.data or []
     if not items:
         raise HTTPException(status_code=400, detail="Add at least one expense before submitting this claim.")
@@ -500,3 +500,96 @@ def override_claim(
         claim=claim,
     )
     return {"claim": updated}
+
+
+REIMBURSEMENT_STATES = ("Not started", "Scheduled", "Paid")
+
+
+@router.post("/claims/{claim_id}/reimbursement")
+def set_reimbursement(
+    claim_id: str,
+    status: str = Body(..., embed=True),
+    reference: str = Body("", embed=True),
+    principal: Principal = Depends(require_finance),
+):
+    """Record where an approved claim is in the payment run.
+
+    Approved is not the same as paid, and the gap between them is where 'when
+    do I get my money' lives — tracking it separately from the approval verdict
+    lets the app answer it rather than the employee emailing finance.
+    """
+    normalized = str(status or "").strip().title()
+    if normalized not in REIMBURSEMENT_STATES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Reimbursement status must be one of: {', '.join(REIMBURSEMENT_STATES)}.")
+
+    claim = load_claim_in_company(claim_id, principal.company_id)
+
+    # Paying out something that was never approved is the mistake this guard exists for.
+    if normalized != "Not started" and str(claim.get("status")) != APPROVED:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This claim is {claim.get('status')}, not Approved. "
+                   "Approve it before scheduling payment.")
+
+    payload = {
+        "reimbursement_status": normalized,
+        "reimbursement_reference": (reference or "").strip() or None,
+    }
+    if normalized == "Paid":
+        payload["reimbursed_at"] = datetime.utcnow().isoformat()
+
+    res = db().table("claims").update(payload).eq("id", claim_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Claim not found")
+
+    logger.info("reimbursement %s claim=%s by=%s", normalized, claim_id, principal.id)
+    return {"success": True, "claim": res.data[0]}
+
+
+@router.delete("/claims/{claim_id}")
+def delete_claim(claim_id: str, principal: Principal = Depends(require_submitter)):
+    """Delete an employee's draft, returned, flagged, pending, or rejected claim.
+
+    Any claim that has not yet been approved or paid can be withdrawn/deleted
+    by its owner. Attached expenses are safely detached back to 'Unfiled
+    Expenses' rather than permanently lost.
+
+    Approved, AutoApproved, PartiallyApproved, Scheduled, or Paid claims cannot
+    be deleted because they belong to the immutable financial audit trail.
+    """
+    claim = load_own_claim(claim_id, principal)
+    raw_status = str(claim.get("status") or "")
+    status_key = raw_status.strip().lower().replace(" ", "").replace("_", "")
+    is_unsubmitted_draft = (
+        str(claim.get("current_lane") or "").strip().lower() == "draft"
+        and not claim.get("submitted_at")
+    )
+    immutable_states = {
+        "approved",
+        "autoapproved",
+        "partiallyapproved",
+        "scheduled",
+        "paid",
+        "payoutfailed",
+    }
+    if status_key in immutable_states and not is_unsubmitted_draft:
+        raise HTTPException(
+            status_code=400,
+            detail="Approved or paid claims form part of the immutable financial audit trail and cannot be deleted.",
+        )
+
+    # Detach any attached expenses so they return to unfiled
+    db().table("expenses").update({"claim_id": None}).eq("claim_id", claim_id).execute()
+
+    # Delete the claim record (approval_steps & claim_events cascade)
+    db().table("claims").delete().eq("id", claim_id).execute()
+
+    logger.info("claim deleted id=%s status=%s by=%s", claim_id, raw_status, principal.id)
+    return {
+        "success": True,
+        "claim_id": claim_id,
+        "detail": "Claim deleted. Attached expenses have returned to unfiled expenses.",
+    }
+

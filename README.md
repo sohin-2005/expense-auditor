@@ -6,8 +6,8 @@ explainable decision — **Approved**, **Flagged**, or **Rejected** — with the
 the policy snippet that justified it. A pre-trip planner applies the same policy
 *before* money is spent.
 
-**Stack:** React 19 + Vite (Vercel) · FastAPI + Python 3.11 (Render) · Supabase
-(PostgreSQL + Auth) · Gemini with Groq fallback.
+**Stack:** React 19 + Vite · FastAPI + Python 3.11 · PostgreSQL (pgvector + psycopg) ·
+Self-hosted JWT/Bcrypt Auth · Gemini with Groq & NVIDIA Llama fallback (no OpenAI API key required).
 
 ---
 
@@ -105,26 +105,25 @@ an approver `all` means their own company, not every company in the database.
 ## Architecture
 
 ```
-                       ┌──────────────────────────────────┐
-   Browser ──────────► │  React 19 + Vite  (Vercel)       │
-                       │  src/App.jsx — pages & state     │
-                       │  src/supabase.js — auth session  │
-                       └───────┬──────────────────┬───────┘
-                               │ Bearer JWT       │ email/password
-                               ▼                  ▼
-                  ┌────────────────────┐   ┌──────────────────┐
-                  │ FastAPI  (Render)  │   │ Supabase Auth    │
-                  │ backend/main.py    │   └──────────────────┘
-                  │  • routes + audit  │
-                  │  • policy cache    │──►┌──────────────────┐
-                  │  • claim sync      │   │ Supabase Postgres│
-                  └─────────┬──────────┘   │ profiles/claims/ │
-                            │              │ expenses/…       │
-                            ▼              └──────────────────┘
-                  ┌────────────────────┐
-                  │ backend/           │  task = "text"  → Gemini → Groq
-                  │   ai_provider.py   │  task = "vision"→ Gemini (no fallback)
-                  └────────────────────┘
+                        ┌──────────────────────────────────┐
+    Browser ──────────► │  React 19 + Vite (SPA)           │
+                        │  src/App.jsx — pages & state     │
+                        └───────┬──────────────────┬───────┘
+                                │ Bearer JWT       │ /auth/login
+                                ▼                  ▼
+                   ┌────────────────────┐
+                   │ FastAPI (Backend)  │
+                   │ backend/main.py    │
+                   │  • routes + audit  │──►┌──────────────────────┐
+                   │  • bcrypt + JWTs   │   │ PostgreSQL (pgvector)│
+                   │  • claim lifecycle │   │ profiles/claims/     │
+                   └─────────┬──────────┘   │ expenses/users/…     │
+                             │              └──────────────────────┘
+                             ▼
+                   ┌────────────────────┐
+                   │ backend/           │  task = "text"   → Gemini → Groq → NVIDIA Llama
+                   │   ai_provider.py   │  task = "vision" → Gemini (NVIDIA vision fallback)
+                   └────────────────────┘
 ```
 
 **Request flow for a receipt upload:**
@@ -157,7 +156,7 @@ an approver `all` means their own company, not every company in the database.
   plain `def`, so FastAPI runs them in its threadpool and their synchronous Supabase
   calls cannot stall the process. The five that must stay `async def` — they await an
   upload or an AI call — put every blocking call underneath through `offload()`. AI
-  completions are natively async (`AsyncOpenAI`) with one pooled client per provider.
+  completions are natively async (via `httpx.AsyncClient`) with one pooled client per provider.
   Before this, a single 10–12s vision call froze every other request in the
   deployment, `/health` included.
 - **Boot never crashes on bad config.** Missing env vars are collected into
@@ -262,124 +261,117 @@ Not in git, present locally: `backend/venv/`, `frontend/node_modules/`,
 
 ## Quick start
 
-**Prerequisites:** Python 3.11+, Node 18+, a Supabase project, a Gemini API key
-(and optionally a Groq key).
+**Prerequisites:** Python 3.11+, Node 18+, Docker (optional, for Postgres/containers), and API key for Gemini, Groq, or NVIDIA NIM (NO OpenAI API key required).
 
-### 1. Clone
+---
+
+### Option A: Running with Docker Compose (Recommended)
+
+The easiest way to run the database, backend, and frontend together:
 
 ```bash
+# 1. Clone the repository
 git clone https://github.com/sohin-2005/expense-auditor.git
 cd expense-auditor
+
+# 2. Configure environment (API keys)
+cp backend/.env.example backend/.env
+# Edit backend/.env and paste your GEMINI_API_KEY, GROQ_API_KEY, or NVIDIA_API_KEY
+
+# 3. Spin up PostgreSQL, FastAPI backend, and React frontend
+docker compose up --build
 ```
 
-### 2. Backend
+- **Frontend**: <http://localhost:5174> (or `http://localhost:5173`)
+- **Backend API**: <http://localhost:8001> (or `http://127.0.0.1:8000`)
+- **API Docs**: <http://localhost:8001/docs>
+- **PostgreSQL**: Port `5434` (mapped to container port 5432)
+
+---
+
+### Option B: Running Locally Step-by-Step
+
+#### 1. Start PostgreSQL with pgvector
+
+If using Docker for just the database:
+```bash
+docker compose up -d db
+```
+Or use a local PostgreSQL instance and apply the schema:
+```bash
+psql -U postgres -d expense_auditor -f backend/db/init.sql
+```
+
+#### 2. Start the Backend
 
 ```bash
 cd backend
 python3 -m venv venv
 source venv/bin/activate          # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env              # then fill in the values
+cp .env.example .env              # then fill in your API keys
 ```
 
-Fill in `backend/.env` — at minimum `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`
-and `GEMINI_API_KEY`. Then run:
+In `backend/.env`, set:
+- `DATABASE_URL=postgresql://postgres:postgres@localhost:5432/expense_auditor` (or `localhost:5434` if using Docker DB)
+- `JWT_SECRET=any-long-random-string-32-chars-minimum`
+- `GEMINI_API_KEY=your-gemini-key`
+- `GROQ_API_KEY=your-groq-key` (optional)
+- `NVIDIA_API_KEY=your-nvidia-key` (optional)
 
+Run the backend server:
 ```bash
-python -m uvicorn main:app --reload --app-dir .
+python -m uvicorn main:app --reload --port 8000
 ```
-
-Backend: <http://127.0.0.1:8000> · interactive API docs: <http://127.0.0.1:8000/docs>
-
-Verify the configuration before moving on:
-
+Check health:
 ```bash
 curl -s http://127.0.0.1:8000/health
 ```
 
-`"status": "ok"` with an empty `boot_errors` means you are set. `"degraded"` names
-exactly which variable is missing.
+#### 3. Start the Frontend
 
-### 3. Database
-
-In the Supabase SQL editor, run these **in order**. Each is idempotent, so an
-existing project converges rather than breaking.
-
-| # | File | What it does |
-| --- | --- | --- |
-| 1 | [`001_init.sql`](backend/db/001_init.sql) | Every table and column the API writes, plus the indexes `expenses` and `claims` never had. Required before the app can stop guessing at its own schema. |
-| 2 | [`002_normalize_expense_status.sql`](backend/db/002_normalize_expense_status.sql) | Normalizes `expenses.status` so reads can trust it. Aggregation cannot move into Postgres while the stored verdict differs from the one the app believes. |
-| 3 | [`003_fx.sql`](backend/db/003_fx.sql) | `fx_rates` plus the base-currency columns. **Seed a rate for every currency you use** — its closing comment has the statement. |
-| 4 | [`004_analytics.sql`](backend/db/004_analytics.sql) | The `analytics_summary` aggregation function. Without it `/analytics/summary` returns 503. |
-| 5 | [`005_policy_chunks.sql`](backend/db/005_policy_chunks.sql) | pgvector, `policy_chunks`, the hybrid `match_policy_chunks` function, and the citation columns on `expenses`. **Re-upload your policy afterwards** — chunks are written at upload time, so existing policies have none. |
-| 6 | [`006_employee_fields.sql`](backend/db/006_employee_fields.sql) | Missing-receipt declarations, mileage, cost centres, reimbursement tracking, and the `mileage_rates` table. **Seed a mileage rate** — its closing comment has the statement. |
-| 7 | [`007_profiles_and_recovery.sql`](backend/db/007_profiles_and_recovery.sql) | Profile fields (phone, job title, company name, photo) and security-question password recovery. Also create a **private `avatars` storage bucket**. |
-| 8 | [`travel_plans.sql`](backend/db/travel_plans.sql) | The trip-planning table. |
-| 9 | [`profiles_authorization.sql`](backend/db/profiles_authorization.sql) | RLS and the trigger that stop users granting themselves a role. |
-
-Step 9 is **required, not optional**. Without it the browser can still write its own
-`profiles.role`, and every server-side role check downstream is trivially bypassed by
-signing up as finance. Its closing comment has the one-off statement that promotes
-your first **administrator** and your first finance user — nobody can self-assign a role afterwards.
-
-Then, under **Storage → New bucket**, create a bucket named `receipts` with **Public
-bucket OFF**. Receipts are served through short-lived signed URLs gated on
-ownership, so a public bucket would undo that. Set `SUPABASE_RECEIPT_BUCKET` if you
-name it something else.
-
-### 4. Frontend
-
-In a second terminal:
-
+In another terminal:
 ```bash
 cd frontend
 npm install
-cp .env.example .env              # then fill in the values
 npm run dev
 ```
 
-Frontend: <http://localhost:5173>
+Frontend will run at <http://localhost:5173>.
 
-### 5. First run
+---
 
-1. Sign up — pick a role; choose `finance` to see every page.
-2. Go to **Company Policy** and upload a text-based policy PDF (scanned-image PDFs
-   have no extractable text and are rejected with a clear message).
-3. Go to **Expense Claims → New Claim**, then upload a receipt.
+### First Run & Demo Flow
 
-Without a policy uploaded, audits still run but have nothing to enforce against.
+1. Open <http://localhost:5173>.
+2. Register an account or sign in as an admin or employee.
+3. Upload a company expense policy PDF under **Company Policy**.
+4. Upload receipts under **Expense Claims → New Claim** to see real-time AI OCR extraction and automated policy compliance evaluation!
 
 ---
 
 ## Environment variables
 
-### Backend (`backend/.env`, or Render → Environment)
+### Backend (`backend/.env`, or Docker / Render)
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `SUPABASE_URL` | **yes** | — | Supabase project URL. |
-| `SUPABASE_SERVICE_ROLE_KEY` | **yes** | — | Service-role key. Bypasses RLS — server-side only, never in the frontend. |
-| `GEMINI_API_KEY` | **yes** | — | Vision + primary text provider. Without it, image receipts 503; vision has no fallback. |
-| `GROQ_API_KEY` | no | — | Fallback for **text** tasks only. Strongly recommended. |
-| `FRONTEND_ORIGINS` | prod | — | Comma-separated extra CORS origins. `localhost:5173` and `https://*.vercel.app` are always allowed. |
-| `EXPENSE_AUDIT_FAST_MODE` | no | `1` | Smaller policy context (12 KB vs 18 KB) and fewer PDF pages (8 vs 20). |
-| `GEMINI_TEXT_MODEL` | no | `gemini-2.5-flash` | Text model. |
-| `GEMINI_VISION_MODEL` | no | `gemini-2.5-flash` | Vision model. |
-| `GROQ_TEXT_MODEL` | no | `qwen/qwen3.8-27b` | Groq text model. |
-| `AI_PRIMARY_PROVIDER` | no | `gemini` | Set to `groq` to reverse the text chain order. |
-| `AI_TIMEOUT_SECONDS` | no | `45.0` | Per-request AI timeout. Vision measures at 10–12 s with 29 s outliers. |
-| `AI_RETRIES` | no | `1` | Retries per provider before falling through to the next. |
+| `DATABASE_URL` | **yes** | — | PostgreSQL connection URI with pgvector. |
+| `JWT_SECRET` | **yes** | — | Secret string used for signing and verifying authentication tokens. |
+| `JWT_EXPIRY_HOURS` | no | `72` | Hours until issued auth tokens expire. |
+| `GEMINI_API_KEY` | **yes** | — | Google Gemini API key. Handles text auditing, receipt vision OCR, and policy embeddings. |
+| `GROQ_API_KEY` | no | — | Fast text fallback for text auditing and PDF extraction. |
+| `NVIDIA_API_KEY` | no | — | NVIDIA NIM API key for Meta Llama models (`meta/llama-3.3-70b-instruct`). |
+| `FRONTEND_ORIGINS` | prod | — | Comma-separated CORS origins. `localhost:5173` and `localhost:5174` are always allowed. |
+| `AI_PRIMARY_PROVIDER` | no | `gemini` | Primary text provider: `gemini`, `groq`, or `nvidia`. |
 
-A malformed `AI_TIMEOUT_SECONDS` or `AI_RETRIES` falls back to its default with a
-logged warning rather than crashing at import time.
+> **Note on OpenAI**: No OpenAI package or API key is needed or used. Gemini, Groq, and NVIDIA NIM are called directly via native async HTTP (`httpx`).
 
-### Frontend (`frontend/.env`, or Vercel → Environment Variables)
+### Frontend (`frontend/.env`)
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `VITE_API_URL` | yes | Backend base URL, no trailing slash. Falls back to `http://127.0.0.1:8000` on localhost. |
-| `VITE_SUPABASE_URL` | yes | Supabase project URL. |
-| `VITE_SUPABASE_KEY` | yes | Supabase **anon** key. Never the service-role key — every `VITE_*` value is inlined into the public JS bundle. |
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `VITE_API_URL` | yes | `http://127.0.0.1:8000` | Backend API base URL (no trailing slash). |
 
 > Vite inlines `VITE_*` at **build** time. After changing these in Vercel you must
 > **redeploy**; restarting is not enough.
@@ -528,11 +520,11 @@ production outage when a provider retired a model. Two rules follow from that:
 
 | Task | Chain | On total failure |
 | --- | --- | --- |
-| `TEXT` | Gemini → Groq (reversible via `AI_PRIMARY_PROVIDER`) | `AIUnavailableError` → HTTP 503 |
-| `VISION` | Gemini only — the Groq account has no vision model | `AIUnavailableError` → HTTP 503 |
+| `TEXT` | Gemini → Groq → NVIDIA Llama (prioritizable via `AI_PRIMARY_PROVIDER`) | `AIUnavailableError` → HTTP 503 |
+| `VISION` | Gemini → NVIDIA vision (if configured) | `AIUnavailableError` → HTTP 503 |
 
-Both providers expose OpenAI-compatible chat endpoints, so one client class serves
-both; only `base_url`, key and model differ.
+Providers expose standard REST chat completion endpoints, served directly by
+`httpx` without any third-party AI SDK.
 
 **Resilience details:**
 

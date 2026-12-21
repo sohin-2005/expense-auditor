@@ -237,3 +237,82 @@ def test_policy_document_extraction_and_onboarding(client):
     reg_data = comp_res.json()
     assert reg_data["success"] is True
 
+
+def test_clerk_onboarding_company_and_employee_join(client):
+    """Clerk users without a profile get needs_onboarding=True and can either onboard a company or join one."""
+    import deps
+
+    unique_code = f"ck-{uuid.uuid4().hex[:6]}"
+    admin_id = str(uuid.uuid4())
+    admin_email = f"founder@{unique_code}.com"
+    emp_id = str(uuid.uuid4())
+    emp_email = f"alex@{unique_code}.com"
+    outsider_id = str(uuid.uuid4())
+    outsider_email = f"stranger@other-{unique_code}.com"
+
+    pool = get_pool()
+    with pool.connection() as conn:
+        for uid, em in [(admin_id, admin_email), (emp_id, emp_email), (outsider_id, outsider_email)]:
+            conn.execute(
+                "INSERT INTO public.users (id, email, password_hash) VALUES (%s, %s, '!')",
+                (uid, em),
+            )
+        conn.commit()
+
+    current = {"user": deps.AuthUser(admin_id, admin_email, full_name="Founder User")}
+    app.dependency_overrides[deps.get_current_user] = lambda: current["user"]
+    try:
+        # 1. Un-onboarded Clerk user gets needs_onboarding=True from /auth/me
+        me_res = client.get("/auth/me")
+        assert me_res.status_code == 200, me_res.text
+        me_data = me_res.json()
+        assert me_data["needs_onboarding"] is True
+        assert me_data["profile"] is None
+
+        # 2. Founder provisions a new company via /auth/company/onboard
+        onboard_res = client.post("/auth/company/onboard", json={
+            "company_name": f"Clerk SaaS {unique_code}",
+            "company_code": unique_code,
+            "domain": f"{unique_code}.com",
+            "currency": "INR",
+            "admin_full_name": "Founder User",
+            "roster": [
+                {
+                    "employee_id_code": "EMP-10",
+                    "full_name": "Alex Rivera",
+                    "email": emp_email,
+                    "role": "employee",
+                    "department": "Product",
+                }
+            ],
+        })
+        assert onboard_res.status_code == 200, onboard_res.text
+        onboard_data = onboard_res.json()
+        assert onboard_data["success"] is True
+        assert onboard_data["profile"]["role"] == "admin"
+        assert onboard_data["profile"]["company_id"] == unique_code
+        assert onboard_data["capabilities"]["manage_users"] is True
+
+        # 3. Subsequent /auth/me reflects onboarded admin profile
+        me_after = client.get("/auth/me")
+        assert me_after.status_code == 200
+        assert me_after.json()["needs_onboarding"] is False
+        assert me_after.json()["profile"]["role"] == "admin"
+
+        # 4. Listed employee joins the company via /auth/employee/join
+        current["user"] = deps.AuthUser(emp_id, emp_email, full_name="Alex Rivera")
+        join_res = client.post("/auth/employee/join", json={"company_id": unique_code})
+        assert join_res.status_code == 200, join_res.text
+        join_data = join_res.json()
+        assert join_data["success"] is True
+        assert join_data["profile"]["role"] == "employee"
+        assert join_data["profile"]["company_id"] == unique_code
+
+        # 5. Unlisted email outside company domain is rejected with 403
+        current["user"] = deps.AuthUser(outsider_id, outsider_email, full_name="Stranger")
+        bad_join = client.post("/auth/employee/join", json={"company_id": unique_code})
+        assert bad_join.status_code == 403
+    finally:
+        app.dependency_overrides.pop(deps.get_current_user, None)
+
+

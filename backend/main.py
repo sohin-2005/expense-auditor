@@ -16,7 +16,7 @@ import config
 from config import UPLOAD_DIR
 
 from routers import (admin, admin_overview, admin_people, analytics, auth, claims,
-                     expenses, health, payouts, policy, profile, trips)
+                     expenses, finance_config, health, maps, payouts, policy, profile, trips)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,8 @@ default_frontend_origins = [
     "http://127.0.0.1:5173",
     "http://localhost:5174",
     "http://127.0.0.1:5174",
+    "http://localhost:5175",
+    "http://127.0.0.1:5175",
 ]
 allowed_frontend_origins = list(dict.fromkeys(
     default_frontend_origins + extra_frontend_origins
@@ -86,3 +88,5 @@ app.include_router(admin_people.router)
 app.include_router(admin_overview.router)
 app.include_router(analytics.router)
 app.include_router(payouts.router)
+app.include_router(maps.router)
+app.include_router(finance_config.router)

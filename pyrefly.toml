@@ -1,0 +1,6 @@
+search-path = ["backend"]
+python-interpreter-path = "backend/venv/bin/python"
+site-package-path = ["backend/venv/lib/python3.13/site-packages"]
+enable-fallback-search-path = true
+infer-with-first-use = false
+ignore-missing-imports = ["*"]

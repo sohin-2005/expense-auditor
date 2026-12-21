@@ -58,7 +58,7 @@ def test_self_approval_prevention():
         actor_type="user",
     )
     assert not allowed
-    assert "Self-approval violation" in err
+    assert err is not None and "Self-approval violation" in err
 
 
 def test_authorized_manager_approval():

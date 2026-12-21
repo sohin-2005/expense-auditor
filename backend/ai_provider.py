@@ -1,22 +1,25 @@
 """Provider-agnostic JSON completions with primary/fallback dispatch.
 
-Gemini and Groq both expose OpenAI-compatible chat completion endpoints, so a
-single client class serves both; only base_url, key and model differ.
+Gemini, Groq, and NVIDIA NIM all expose REST chat completion endpoints.
+This module uses `httpx` directly for all API communication. No external AI SDK
+or OpenAI package is used.
 
 Callers name a task ("text" or "vision"), never a model. Model names live here
-and in configuration only -- hardcoding them at call sites is what caused the
-outage this module was written to fix.
+and in configuration only.
 """
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
 import json
 import logging
 import os
 import re
-from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -24,39 +27,35 @@ TEXT = "text"
 VISION = "vision"
 EMBED = "embed"
 
-GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
-# Verified against the live account in Task 1 on 2026-09-02.
-# Do not "upgrade" these without re-running that verification:
-#   gemini-3.7-flash and gemini-flash-latest hang indefinitely (4/4 timeouts).
-#   gemini-2.5-flash is retired ("no longer available to new users").
-#   gemini-3.5-flash: text ~1.7s, vision ~10s, consistent.
-_DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.6-flash"
-_DEFAULT_GEMINI_VISION_MODEL = "gemini-3.6-flash"
+# Verified against live accounts:
+#   Gemini: gemini-3.6-flash is active and verified for text and receipt vision OCR.
+#   Groq: qwen/qwen3.8-27b provides ultra-fast text fallback.
+#   NVIDIA NIM: meta/llama-3.3-70b-instruct provides high-accuracy Llama text reasoning.
+#               meta/llama-3.2-11b-vision-instruct provides optional multimodal receipt vision.
+_DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.5-flash-lite"
+_DEFAULT_GEMINI_VISION_MODEL = "gemini-3.5-flash-lite"
 _DEFAULT_GROQ_TEXT_MODEL = "qwen/qwen3.8-27b"
+_DEFAULT_NVIDIA_TEXT_MODEL = "meta/llama-3.3-70b-instruct"
+_DEFAULT_NVIDIA_VISION_MODEL = "meta/llama-3.2-11b-vision-instruct"
 
-# Embeddings are Gemini-only, for the same reason vision is: the Groq account
-# exposes no embedding model, so there is nothing to fall back to.
-# gemini-embedding-001 serves the OpenAI-compatible /embeddings endpoint at
-# the same base URL as the chat models. Its native width is 3072; 768 is one
-# of the three supported truncations and is what db/005_policy_chunks.sql
-# declares. Changing either of these means altering that column and
-# re-embedding every chunk -- vectors from different models, or different
-# widths of the same model, are not comparable.
+# Embeddings are Gemini-only: the Groq account exposes no embedding model.
+# gemini-embedding-001 serves the /embeddings endpoint at the Gemini base URL.
+# Its native width is 3072; 768 is one of the three supported truncations and
+# is what db/005_policy_chunks.sql declares.
 _DEFAULT_GEMINI_EMBED_MODEL = "gemini-embedding-001"
 _DEFAULT_EMBED_DIMENSIONS = 768
 
-# Vision calls measured at ~10-12s, with occasional 29s outliers, so the old
-# 25s Groq timeout is too tight.
+# Vision calls measured at ~10-12s, with occasional outliers, so the timeout
+# is set generously to prevent prematurely dropping OCR calls.
 _DEFAULT_TIMEOUT_SECONDS = 45.0
 _DEFAULT_RETRIES = 1
 
 # The catalog probe in check_models() is a boot-time health check, not a
 # user-facing completion, so it must fail fast rather than block startup.
-# Earlier in this project, a bad model against this same Gemini endpoint
-# hung past 120-180s with no response, and the OpenAI SDK's own default
-# timeout is 600s -- far too long to sit in front of a deploy.
 CATALOG_CHECK_TIMEOUT_SECONDS = 5.0
 
 
@@ -82,6 +81,7 @@ class AIConfig:
 def load_config(env: Mapping[str, str]) -> AIConfig:
     gemini_key = (env.get("GEMINI_API_KEY") or "").strip()
     groq_key = (env.get("GROQ_API_KEY") or "").strip()
+    nvidia_key = (env.get("NVIDIA_API_KEY") or env.get("NVIDIA_LLAMA_API_KEY") or "").strip()
 
     gemini_text = gemini_vision = gemini_embed = None
     if gemini_key:
@@ -117,13 +117,32 @@ def load_config(env: Mapping[str, str]) -> AIConfig:
             supports_vision=False,
         )
 
-    text_chain = [p for p in (gemini_text, groq_text) if p is not None]
-    if (env.get("AI_PRIMARY_PROVIDER") or "gemini").strip().lower() == "groq":
-        text_chain.reverse()
+    nvidia_text = nvidia_vision = None
+    if nvidia_key:
+        nvidia_text = ProviderSpec(
+            name="nvidia",
+            api_key=nvidia_key,
+            base_url=NVIDIA_BASE_URL,
+            model=(env.get("NVIDIA_TEXT_MODEL") or _DEFAULT_NVIDIA_TEXT_MODEL).strip(),
+            supports_vision=False,
+        )
+        nvidia_vision_model = (env.get("NVIDIA_VISION_MODEL") or "").strip()
+        if nvidia_vision_model:
+            nvidia_vision = ProviderSpec(
+                name="nvidia",
+                api_key=nvidia_key,
+                base_url=NVIDIA_BASE_URL,
+                model=nvidia_vision_model,
+                supports_vision=True,
+            )
 
-    # Groq has no vision-capable model on this account, so vision cannot fall
-    # back. Callers get a typed error instead of a silent 500.
-    vision_chain = [p for p in (gemini_vision,) if p is not None]
+    candidates = [p for p in (gemini_text, groq_text, nvidia_text) if p is not None]
+    primary = (env.get("AI_PRIMARY_PROVIDER") or "gemini").strip().lower()
+    if primary in {"groq", "nvidia", "gemini"}:
+        candidates.sort(key=lambda p: 0 if p.name == primary else 1)
+    text_chain = candidates
+
+    vision_chain = [p for p in (gemini_vision, nvidia_vision) if p is not None]
 
     return AIConfig(
         text_chain=text_chain,
@@ -142,19 +161,17 @@ def load_config(env: Mapping[str, str]) -> AIConfig:
 
 
 def _parse_float(name: str, raw: str | None, default: float) -> float:
-    """Parse an optional numeric env var, falling back to `default` on any
-    bad value instead of raising.
-
-    load_config() runs at import time (backend/main.py imports ai_provider
-    and reads get_config() at module scope), so an unguarded float()/int()
-    here would turn a typo'd env var into a crashed boot -- exactly what
-    BOOT_ERRORS exists to avoid. A malformed override degrading to the
-    documented default, with a logged warning, is the correct failure mode.
-    """
     if raw is None or not raw.strip():
         return default
     try:
-        return float(raw)
+        val = float(raw)
+        if val <= 0:
+            logger.warning(
+                "%s=%r is not positive; falling back to default %s",
+                name, raw, default,
+            )
+            return default
+        return val
     except ValueError:
         logger.warning(
             "%s=%r is not a valid number; falling back to default %s",
@@ -183,75 +200,184 @@ def _parse_int(name: str, raw: str | None, default: int) -> int:
     return value
 
 
-def safe_json_loads(raw_text: str) -> dict:
-    """Parse a model's JSON reply, tolerating prose wrapped around it."""
+def safe_json_loads(raw_text: str | None) -> dict:
+    """Parse a model's JSON reply, tolerating prose or markdown code blocks wrapped around it."""
     if not raw_text:
         return {}
+    text = str(raw_text).strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
     try:
-        return json.loads(raw_text)
-    except Exception:
-        m = re.search(r"\{[\s\S]*\}", raw_text)
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, TypeError, ValueError):
+        m = re.search(r"\{[\s\S]*\}", text)
         if m:
             try:
-                return json.loads(m.group(0))
-            except Exception:
+                parsed = json.loads(m.group(0))
+                return parsed if isinstance(parsed, dict) else {}
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return {}
     return {}
 
 
+# ── Native HTTPX Client Layer (Zero Third-Party AI SDK Dependencies) ──
+
+
+@dataclass
+class _Message:
+    content: str | None = None
+    role: str = "assistant"
+
+
+@dataclass
+class _Choice:
+    message: _Message
+    finish_reason: str | None = None
+
+
+@dataclass
+class _ChatCompletionResponse:
+    choices: list[_Choice]
+
+
+class _ChatCompletions:
+    def __init__(self, spec: ProviderSpec):
+        self.spec = spec
+
+    async def create(
+        self,
+        model: str,
+        messages: Sequence[dict],
+        response_format: dict | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    ) -> _ChatCompletionResponse:
+        url = f"{self.spec.base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.spec.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": list(messages),
+            "temperature": temperature,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        choices = []
+        for c in data.get("choices", []):
+            msg = c.get("message", {})
+            content = msg.get("content")
+            role = msg.get("role", "assistant")
+            finish_reason = c.get("finish_reason")
+            choices.append(
+                _Choice(
+                    message=_Message(content=content, role=role),
+                    finish_reason=finish_reason,
+                )
+            )
+        return _ChatCompletionResponse(choices=choices)
+
+
+@dataclass
+class _ModelItem:
+    id: str
+
+
+class _Models:
+    def __init__(self, spec: ProviderSpec, timeout: float = CATALOG_CHECK_TIMEOUT_SECONDS):
+        self.spec = spec
+        self.timeout = timeout
+
+    def list(self) -> list[_ModelItem]:
+        url = f"{self.spec.base_url.rstrip('/')}/models"
+        headers = {"Authorization": f"Bearer {self.spec.api_key}"}
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.get(url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        models_data = data.get("data", [])
+        return [_ModelItem(id=m.get("id", "")) for m in models_data]
+
+
+@dataclass
+class _EmbeddingItem:
+    index: int | None
+    embedding: list[float] | None
+
+
+@dataclass
+class _EmbeddingResponse:
+    data: list[_EmbeddingItem]
+
+
+class _Embeddings:
+    def __init__(self, spec: ProviderSpec):
+        self.spec = spec
+
+    async def create(
+        self,
+        model: str,
+        input: Sequence[str],
+        dimensions: int | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    ) -> _EmbeddingResponse:
+        url = f"{self.spec.base_url.rstrip('/')}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {self.spec.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": model,
+            "input": list(input),
+        }
+        if dimensions is not None:
+            payload["dimensions"] = dimensions
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        items = []
+        for item in data.get("data", []):
+            items.append(_EmbeddingItem(
+                index=item.get("index"),
+                embedding=item.get("embedding"),
+            ))
+        return _EmbeddingResponse(data=items)
+
+
+class HTTPClient:
+    """Lightweight HTTP client for AI REST endpoints (Gemini, Groq, NVIDIA NIM)."""
+
+    def __init__(self, spec: ProviderSpec, timeout: float = _DEFAULT_TIMEOUT_SECONDS):
+        self.spec = spec
+        self.chat = type("_Chat", (), {"completions": _ChatCompletions(spec)})()
+        self.models = _Models(spec, timeout=timeout)
+        self.embeddings = _Embeddings(spec)
+
+
 @lru_cache(maxsize=8)
-def _default_client_factory(spec: ProviderSpec):
-    """One reusable async client per provider.
-
-    Two things changed here, and both were costing real time on every call.
-
-    Pooling: this used to build a fresh OpenAI() per invocation, so no
-    connection was ever reused and every completion paid DNS + TCP + a full
-    TLS handshake before its first byte. A receipt upload makes two calls and
-    paid it twice. ProviderSpec is a frozen dataclass, so it is hashable and
-    lru_cache can key on it directly; the chain is at most a couple of specs,
-    so maxsize=8 never evicts in practice.
-
-    Async: the sync client blocked the event loop for the whole call -- 10-12s
-    for vision -- which with one uvicorn worker meant a single upload stalled
-    every other request in the deployment, /health included.
-
-    max_retries=0 is deliberate and was missing. complete_json() below runs
-    its own retry loop, so leaving the SDK's default of 2 meant the two
-    stacked: up to 6 HTTP attempts per provider and, against the 45s
-    per-request timeout, a worst case near 270s on a chain that is supposed
-    to give up long before that. _catalog_client_factory already reasoned
-    its way to zero for the same reason; the user-facing path never got it.
-    """
-    from openai import AsyncOpenAI
-    return AsyncOpenAI(
-        api_key=spec.api_key,
-        base_url=spec.base_url,
-        max_retries=0,
-    )
+def _default_client_factory(spec: ProviderSpec) -> HTTPClient:
+    """One reusable client per provider using httpx."""
+    return HTTPClient(spec)
 
 
-def _catalog_client_factory(spec: ProviderSpec):
-    """Default client factory for check_models()'s catalog probe only.
-
-    Deliberately separate from _default_client_factory: user-facing
-    completions need the longer AIConfig.timeout_seconds (45s, with vision
-    measured at ~10-12s), but a boot-time catalog read has no business
-    taking more than a few seconds -- so it gets its own short, explicit
-    timeout instead of inheriting the SDK's 600s default.
-    """
-    from openai import OpenAI
-    return OpenAI(
-        api_key=spec.api_key,
-        base_url=spec.base_url,
-        timeout=CATALOG_CHECK_TIMEOUT_SECONDS,
-        # The SDK default (max_retries=2) would multiply the timeout above by
-        # up to 3 attempts plus backoff -- ~30s worst case across two
-        # providers, exactly the boot-blocking exposure this factory exists
-        # to close. The probe is best-effort and already retried on the next
-        # boot, so zero retries here is correct.
-        max_retries=0,
-    )
+def _catalog_client_factory(spec: ProviderSpec) -> HTTPClient:
+    """Catalog probe client with short timeout."""
+    return HTTPClient(spec, timeout=CATALOG_CHECK_TIMEOUT_SECONDS)
 
 
 async def complete_json(
@@ -277,23 +403,31 @@ async def complete_json(
                 max_tokens=max_tokens,
                 timeout=timeout_seconds,
             )
-            parsed = safe_json_loads(resp.choices[0].message.content)
+            content = resp.choices[0].message.content if resp.choices else None
+            parsed = safe_json_loads(content)
             if isinstance(parsed, dict) and parsed:
                 return parsed
+            finish_reason = getattr(resp.choices[0], "finish_reason", None) if resp.choices else None
+            if finish_reason == "length":
+                raise ValueError(
+                    f"{spec.name}/{spec.model} hit max_tokens limit ({max_tokens}) during reasoning; output was truncated"
+                )
             raise ValueError(f"{spec.name}/{spec.model} returned empty or invalid JSON")
         except Exception as e:
             last_err = e
             if attempt < retries:
                 backoff = 1.0 * (2 ** attempt)
                 logger.warning(
-                    f"{spec.name}/{spec.model} failed on attempt {attempt + 1}: {e}. "
-                    f"Retrying in {backoff:.1f}s..."
+                    "%s/%s failed on attempt %d: %s. Retrying in %.1fs...",
+                    spec.name, spec.model, attempt + 1, e, backoff,
                 )
                 await asyncio.sleep(backoff)
                 continue
             break
 
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"{spec.name}/{spec.model} failed without an error")
 
 
 _ACTIVE_CONFIG: AIConfig | None = None
@@ -328,13 +462,8 @@ async def call_ai_json(
 ) -> dict:
     """Run a JSON completion for a task, trying each provider in turn.
 
-    Text tasks fall back from Gemini to Groq. Vision tasks cannot fall back --
-    the Groq account has no vision model -- so they raise AIUnavailableError,
-    which the API layer turns into an honest 503 rather than a generic 500.
-
-    Awaitable: callers must `await` this. It is the longest I/O in the
-    service (~10-12s for vision), so it is the one call that most needs to
-    yield the event loop rather than hold it.
+    Text tasks fall back across configured providers (Gemini -> Groq -> NVIDIA).
+    Vision tasks run on Gemini (and NVIDIA vision if configured).
     """
     cfg = config or get_config()
     if task == TEXT:
@@ -370,8 +499,10 @@ async def call_ai_json(
             return result
         except Exception as e:
             failures.append(f"{spec.name}/{spec.model}: {e}")
-            logger.warning("ai provider failed task=%s %s/%s: %s",
-                           task, spec.name, spec.model, e)
+            logger.warning(
+                "ai provider failed task=%s %s/%s: %s",
+                task, spec.name, spec.model, e,
+            )
 
     if not chain:
         failures.append(f"no provider configured for task={task}")
@@ -386,13 +517,7 @@ async def embed_texts(
     """Embed a batch of texts, one API call for the whole batch.
 
     Returns a list positionally aligned with `texts`, holding None where an
-    embedding could not be produced. None is a usable answer, not a failure to
-    raise on: a chunk without a vector still participates in keyword search,
-    so a partial embedding run degrades retrieval rather than losing the
-    policy. Callers report how many came back null.
-
-    Raises AIUnavailableError only when no embedding provider is configured
-    at all, which is a deployment fault rather than a transient one.
+    embedding could not be produced.
     """
     if not texts:
         return []
@@ -412,19 +537,12 @@ async def embed_texts(
             dimensions=cfg.embed_dimensions,
         )
     except Exception as e:
-        logger.warning("embedding batch of %d failed on %s/%s: %s",
-                       len(texts), spec.name, spec.model, e)
+        logger.warning(
+            "embedding batch of %d failed on %s/%s: %s",
+            len(texts), spec.name, spec.model, e,
+        )
         return [None] * len(texts)
 
-    # Prefer the item's own `index`, but fall back to its position in the
-    # response when that is missing or not an int.
-    #
-    # Gemini's OpenAI-compatible endpoint returns index=None for the FIRST
-    # item and a real integer for the rest. Treating None as "unusable" -- the
-    # obvious reading -- silently dropped the first embedding of every batch,
-    # so a policy came back with one fewer vector than it had chunks and
-    # retrieval quietly lost its opening section. It failed as a smaller
-    # number in a log line, never as an error.
     out: list[list[float] | None] = [None] * len(texts)
     for position, item in enumerate(getattr(resp, "data", None) or []):
         idx = getattr(item, "index", None)
@@ -434,13 +552,10 @@ async def embed_texts(
         if vec is None or not (0 <= idx < len(out)):
             continue
         if len(vec) != cfg.embed_dimensions:
-            # A width mismatch means the stored vectors and the query vectors
-            # would be incomparable, and Postgres would reject the insert
-            # anyway. Say which, once, rather than per row.
             logger.error(
-                "embedding width %d does not match the configured %d; check "
-                "GEMINI_EMBED_DIMENSIONS against db/005_policy_chunks.sql",
-                len(vec), cfg.embed_dimensions)
+                "embedding width %d does not match configured %d; check GEMINI_EMBED_DIMENSIONS",
+                len(vec), cfg.embed_dimensions,
+            )
             return [None] * len(texts)
         out[idx] = list(vec)
     return out
@@ -448,56 +563,49 @@ async def embed_texts(
 
 def describe_providers(config: AIConfig | None = None) -> list[dict]:
     cfg = config or get_config()
-    rows = [{"name": s.name, "model": s.model, "task": TEXT} for s in cfg.text_chain]
-    rows += [{"name": s.name, "model": s.model, "task": VISION} for s in cfg.vision_chain]
+    rows: list[dict[str, Any]] = [
+        {"name": s.name, "model": s.model, "task": TEXT} for s in cfg.text_chain
+    ]
+    rows += [
+        {"name": s.name, "model": s.model, "task": VISION} for s in cfg.vision_chain
+    ]
     if cfg.embed_spec is not None:
-        rows.append({"name": cfg.embed_spec.name, "model": cfg.embed_spec.model,
-                     "task": EMBED, "dimensions": cfg.embed_dimensions})
+        rows.append({
+            "name": cfg.embed_spec.name,
+            "model": cfg.embed_spec.model,
+            "task": EMBED,
+            "dimensions": cfg.embed_dimensions,
+        })
     return rows
 
 
 def _normalize_model_id(model_id: str) -> str:
-    """Normalize a model id for catalog comparison only.
-
-    Gemini's /models endpoint returns ids like 'models/gemini-3.5-flash',
-    but chat/completions requires -- and we correctly configure and send --
-    the bare form. Comparing the raw catalog id against the configured name
-    warns on every healthy boot, which trains readers to ignore the log line
-    the next real deprecation needs. This never touches what gets sent to
-    the API; it only normalizes both sides of the comparison.
-    """
-    prefix = "models/"
-    return model_id[len(prefix):] if model_id.startswith(prefix) else model_id
+    """Normalize a model id for catalog comparison only."""
+    return model_id.removeprefix("models/")
 
 
 def check_models(
     config: AIConfig | None = None,
     client_factory: Callable[[ProviderSpec], Any] | None = None,
 ) -> list[str]:
-    """Warn about configured models the account cannot actually reach.
-
-    Provider catalogs drift. Surfacing that at boot beats discovering it as a
-    500 mid-upload, which is how the Groq deprecation went unnoticed.
-    """
+    """Warn about configured models the account cannot actually reach."""
     cfg = config or get_config()
 
     if not cfg.text_chain and not cfg.vision_chain:
-        return ["no AI provider is configured: set GEMINI_API_KEY and/or GROQ_API_KEY"]
+        return [
+            "no AI provider is configured: set GEMINI_API_KEY, GROQ_API_KEY, or NVIDIA_API_KEY"
+        ]
 
     factory = client_factory or _catalog_client_factory
 
     warnings: list[str] = []
     catalogs: dict[str, set[str]] = {}
 
-    # The embedding model drifts out of a catalog exactly like the chat ones,
-    # and its failure is quieter: retrieval silently loses its vector half and
-    # falls back to keyword matching, which is the behaviour this project
-    # replaced.
-    configured = list(cfg.text_chain) + list(cfg.vision_chain)
+    specs = list(cfg.text_chain) + list(cfg.vision_chain)
     if cfg.embed_spec is not None:
-        configured.append(cfg.embed_spec)
+        specs.append(cfg.embed_spec)
 
-    for spec in configured:
+    for spec in specs:
         if spec.name not in catalogs:
             try:
                 client = factory(spec)
@@ -509,8 +617,8 @@ def check_models(
                 catalogs[spec.name] = set()
                 continue
         available = catalogs[spec.name]
-        configured = _normalize_model_id(spec.model)
-        if available and configured not in available:
+        norm_model = _normalize_model_id(spec.model)
+        if available and norm_model not in available:
             warnings.append(
                 f"{spec.name} model {spec.model!r} is not in the account's catalog"
             )

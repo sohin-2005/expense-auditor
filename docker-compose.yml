@@ -10,7 +10,7 @@ services:
     ports:
       - "${POSTGRES_PORT:-5434}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - clerk_postgres_data:/var/lib/postgresql/data
       - ./backend/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d expense_auditor"]
@@ -23,12 +23,15 @@ services:
     build: ./backend
     container_name: audixa_backend
     env_file:
+      - path: ./frontend/.env
+        required: true
       - path: ./backend/.env
         required: false
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/expense_auditor
       JWT_SECRET: ${JWT_SECRET:-audixa-dev-jwt-secret-key-32-chars-long!}
     volumes:
+      - ./backend:/app
       - ./backend/uploads:/app/uploads
     ports:
       - "${BACKEND_PORT:-8001}:8000"
@@ -38,7 +41,10 @@ services:
     restart: unless-stopped
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      secrets:
+        - frontend_env
     container_name: audixa_frontend
     ports:
       - "${FRONTEND_PORT:-5174}:80"
@@ -47,4 +53,8 @@ services:
     restart: unless-stopped
 
 volumes:
-  postgres_data:
+  clerk_postgres_data:
+
+secrets:
+  frontend_env:
+    file: ./frontend/.env

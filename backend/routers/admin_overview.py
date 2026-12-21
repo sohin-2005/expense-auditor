@@ -99,8 +99,42 @@ def admin_overview(principal: Principal = Depends(require_admin)):
                if str(c.get("submitted_at") or c.get("created_at") or "") < stale_before]
 
     approved = [c for c in claims if c.get("status") == "Approved"]
+    paid = [c for c in approved
+            if str(c.get("reimbursement_status") or "") == "Paid"]
     unpaid = [c for c in approved
               if str(c.get("reimbursement_status") or "Not started") != "Paid"]
+
+    company_name = None
+    company_currency = config.BASE_CURRENCY
+    roster_pending = 0
+    try:
+        comp_rows = (
+            db().table("companies")
+            .select("name,currency")
+            .eq("id", company)
+            .limit(1)
+            .execute().data or []
+        )
+        if comp_rows:
+            company_name = comp_rows[0].get("name")
+            if comp_rows[0].get("currency"):
+                company_currency = str(comp_rows[0]["currency"]).upper()
+    except Exception:
+        logger.debug("companies lookup skipped for %s", company)
+
+    try:
+        roster_rows = (
+            db().table("company_roster")
+            .select("id,user_id,status")
+            .eq("company_id", company)
+            .execute().data or []
+        )
+        roster_pending = sum(
+            1 for r in roster_rows
+            if not r.get("user_id") and str(r.get("status") or "") != "deactivated"
+        )
+    except Exception:
+        logger.debug("company_roster lookup skipped for %s", company)
 
     # ── expenses ────────────────────────────────────────────────────────
     unconverted = [e for e in expenses if e.get("amount_base") is None]
@@ -109,10 +143,12 @@ def admin_overview(principal: Principal = Depends(require_admin)):
 
     return {
         "company_id": company,
-        "base_currency": config.BASE_CURRENCY,
+        "company_name": company_name,
+        "base_currency": company_currency,
         "generated_at": now.isoformat(),
         "people": {
             "total": len(people),
+            "roster_pending": roster_pending,
             "by_role": by_role,
             "approvers": by_role.get("manager", 0) + by_role.get("finance", 0),
             "administrators": by_role.get("admin", 0),
@@ -128,6 +164,12 @@ def admin_overview(principal: Principal = Depends(require_admin)):
             "awaiting_decision": len(pending),
             "stalled": len(stalled),
             "stalled_days": STALE_CLAIM_DAYS,
+            "approved": len(approved),
+            "approved_value": round(
+                sum(float(c.get("total_amount") or 0) for c in approved), 2),
+            "paid": len(paid),
+            "paid_value": round(
+                sum(float(c.get("total_amount") or 0) for c in paid), 2),
             "approved_unpaid": len(unpaid),
             "approved_unpaid_value": round(
                 sum(float(c.get("total_amount") or 0) for c in unpaid), 2),

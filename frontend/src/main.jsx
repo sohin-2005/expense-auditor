@@ -1,3 +1,4 @@
+import { ClerkProvider } from '@clerk/react';
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import './index.css'
@@ -34,30 +35,6 @@ const code = {
   color: '#496b12',
 }
 
-function SetupNotice() {
-  return (
-    <div style={shell}>
-      <div style={card}>
-        <h1 style={{ fontSize: 20, margin: '0 0 6px', fontWeight: 600 }}>Audixa isn't configured</h1>
-        <p style={{ color: '#4b5563', margin: '0 0 18px', fontSize: 14 }}>
-          The app built and loaded, but these environment variables are missing:
-        </p>
-        <ul style={{ margin: '0 0 18px', paddingLeft: 20 }}>
-          {missingSupabaseEnv.map(name => (
-            <li key={name} style={{ marginBottom: 6 }}><span style={code}>{name}</span></li>
-          ))}
-        </ul>
-        <p style={{ color: '#4b5563', margin: 0, fontSize: 14 }}>
-          Add them in <strong style={{ color: '#111827' }}>Vercel → Project → Settings → Environment
-          Variables</strong> (also set <span style={code}>VITE_API_URL</span> to your backend URL),
-          then <strong style={{ color: '#111827' }}>redeploy</strong>. Vite inlines these at build
-          time, so a redeploy is required — restarting alone won't pick them up. Locally, put them in{' '}
-          <span style={code}>frontend/.env</span>.
-        </p>
-      </div>
-    </div>
-  )
-}
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -115,7 +92,9 @@ class ErrorBoundary extends React.Component {
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <ClerkProvider publishableKey={import.meta.env.VITE_CLERK_PUBLISHABLE_KEY} afterSignOutUrl="/">
+        <App />
+      </ClerkProvider>
     </ErrorBoundary>
   </React.StrictMode>
 )

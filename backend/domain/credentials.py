@@ -63,7 +63,7 @@ def hash_answer(answer: str) -> str:
     return f"{ALGORITHM}${ITERATIONS}${salt}${digest}"
 
 
-def verify_answer(answer: str, stored: str) -> bool:
+def verify_answer(answer: str | None, stored: str | None) -> bool:
     """Constant-time check of an answer against a stored hash.
 
     Returns False rather than raising on a malformed or missing hash: a

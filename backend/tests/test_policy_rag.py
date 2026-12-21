@@ -159,9 +159,11 @@ RETRIEVED = [
 
 
 def test_citation_of_a_retrieved_chunk_resolves():
-    assert policy_rag.verify_citation(47, RETRIEVED)["id"] == 47
+    res1 = policy_rag.verify_citation(47, RETRIEVED)
+    assert res1 is not None and res1["id"] == 47
     # Models return JSON, and JSON numbers arrive as strings often enough.
-    assert policy_rag.verify_citation("47", RETRIEVED)["id"] == 47
+    res2 = policy_rag.verify_citation("47", RETRIEVED)
+    assert res2 is not None and res2["id"] == 47
 
 
 @pytest.mark.parametrize("cited", [99, None, "", "chunk 47", [], {"id": 47}])

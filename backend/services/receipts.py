@@ -33,7 +33,9 @@ def compute_image_dhash(content: bytes) -> Optional[str]:
         diff = []
         for row in range(8):
             for col in range(8):
-                diff.append(img.getpixel((col, row)) > img.getpixel((col + 1, row)))
+                p1 = float(img.getpixel((col, row)))  # type: ignore
+                p2 = float(img.getpixel((col + 1, row)))  # type: ignore
+                diff.append(p1 > p2)
         
         # Convert 64 boolean bits to hexadecimal
         val = 0

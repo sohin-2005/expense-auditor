@@ -10,6 +10,20 @@ export const getClaimDisplayName = (claim) => {
   return claim?.report_name || claim?.purpose || claim?.entity || "Untitled Claim"
 }
 
+export const isClaimDraft = (claim) => {
+  if (!claim) return false
+  const s = String(claim.status || "").trim()
+  if (s === "Draft" || s === "Returned") return true
+  return !claim.submitted_at && String(claim.current_lane || "").trim().toLowerCase() === "draft"
+}
+
+export const canDeleteClaim = (claim) => {
+  if (!claim) return false
+  if (isClaimDraft(claim)) return true
+  const s = String(claim.status || "").trim().toLowerCase().replace(/[\s_]/g, "")
+  return !["approved", "autoapproved", "partiallyapproved", "scheduled", "paid", "payoutfailed"].includes(s)
+}
+
 // Text is the deepened variant so the label clears AA against its own tint; the dot
 // keeps the vivid hue, since a 6px dot is decoration and reads better saturated.
 export const STATUS_STYLES = {

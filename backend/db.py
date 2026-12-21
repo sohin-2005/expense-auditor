@@ -17,13 +17,10 @@ from domain.util import FETCH_ALL_MAX_ROWS, POSTGREST_PAGE_SIZE
 
 logger = logging.getLogger(__name__)
 
-SUPABASE_URL: Optional[str] = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY: Optional[str] = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY")
-
 # Connection pool for PostgreSQL
-_pool: Optional[ConnectionPool] = None
+_pool: Optional[ConnectionPool[psycopg.Connection[dict[str, Any]]]] = None
 
-def get_pool() -> ConnectionPool:
+def get_pool() -> ConnectionPool[psycopg.Connection[dict[str, Any]]]:
     global _pool
     if _pool is None:
         try:
@@ -121,18 +118,18 @@ class TableQuery:
         parent = self
 
         class _NotProxy:
-            def is_(self, column: str, value: Any):
+            def is_(self, column: str, value: Any) -> "TableQuery":
                 if str(value).lower() in ("null", "none"):
                     parent._filters.append((column, "IS_NOT", None))
                 else:
                     parent._filters.append((column, "IS_NOT", value))
                 return parent
 
-            def eq(self, column: str, value: Any):
+            def eq(self, column: str, value: Any) -> "TableQuery":
                 parent._filters.append((column, "!=", value))
                 return parent
 
-            def in_(self, column: str, values: list):
+            def in_(self, column: str, values: list) -> "TableQuery":
                 parent._filters.append((column, "NOT IN", tuple(values) if values else (None,)))
                 return parent
 
@@ -174,32 +171,42 @@ class TableQuery:
     def _build_where_clause(self) -> tuple[sql.Composable, list]:
         if not self._filters:
             return sql.SQL(""), []
-        conditions = []
-        params = []
+        conditions: list[sql.Composable] = []
+        params: list[Any] = []
+        op_map: dict[str, sql.SQL] = {
+            "=": sql.SQL(" = %s"),
+            "!=": sql.SQL(" != %s"),
+            ">": sql.SQL(" > %s"),
+            ">=": sql.SQL(" >= %s"),
+            "<": sql.SQL(" < %s"),
+            "<=": sql.SQL(" <= %s"),
+            "LIKE": sql.SQL(" LIKE %s"),
+            "ILIKE": sql.SQL(" ILIKE %s"),
+        }
         for col, op, val in self._filters:
-            # Handle quoted identifiers if needed (e.g. "date")
             clean_col = col.strip().strip('"')
             identifier = sql.Identifier(clean_col)
             if op == "IS":
                 if val is None or str(val).lower() in ("null", "none"):
-                    conditions.append(identifier + sql.SQL(" IS NULL"))
+                    conditions.append(sql.Composed([identifier, sql.SQL(" IS NULL")]))
                 else:
-                    conditions.append(identifier + sql.SQL(" IS NOT NULL"))
+                    conditions.append(sql.Composed([identifier, sql.SQL(" IS NOT NULL")]))
             elif op == "IS_NOT":
                 if val is None or str(val).lower() in ("null", "none"):
-                    conditions.append(identifier + sql.SQL(" IS NOT NULL"))
+                    conditions.append(sql.Composed([identifier, sql.SQL(" IS NOT NULL")]))
                 else:
-                    conditions.append(identifier + sql.SQL(" IS NULL"))
+                    conditions.append(sql.Composed([identifier, sql.SQL(" IS NULL")]))
             elif op == "IN":
-                conditions.append(identifier + sql.SQL(" = ANY(%s)"))
+                conditions.append(sql.Composed([identifier, sql.SQL(" = ANY(%s)")]))
                 params.append(list(val))
             elif op == "NOT IN":
-                conditions.append(sql.SQL("NOT (") + identifier + sql.SQL(" = ANY(%s))"))
+                conditions.append(sql.Composed([sql.SQL("NOT ("), identifier, sql.SQL(" = ANY(%s))")]))
                 params.append(list(val))
             else:
-                conditions.append(identifier + sql.SQL(f" {op} %s"))
+                op_sql = op_map.get(op, sql.SQL(" = %s"))
+                conditions.append(sql.Composed([identifier, op_sql]))
                 params.append(val)
-        where_sql = sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions)
+        where_sql = sql.Composed([sql.SQL(" WHERE "), sql.SQL(" AND ").join(conditions)])
         return where_sql, params
 
     def execute(self) -> QueryResult:
@@ -225,20 +232,22 @@ class TableQuery:
                     )
 
                     if self._order_by:
-                        order_parts = []
+                        order_parts: list[sql.Composable] = []
                         for col, direction in self._order_by:
                             clean_col = col.strip().strip('"')
-                            order_parts.append(sql.SQL("{} {}").format(
+                            dir_sql = sql.SQL("ASC") if direction.upper() == "ASC" else sql.SQL("DESC")
+                            order_parts.append(sql.Composed([
                                 sql.Identifier(clean_col),
-                                sql.SQL(direction)
-                            ))
-                        query += sql.SQL(" ORDER BY ") + sql.SQL(", ").join(order_parts)
+                                sql.SQL(" "),
+                                dir_sql
+                            ]))
+                        query = sql.Composed([query, sql.SQL(" ORDER BY "), sql.SQL(", ").join(order_parts)])
 
                     if self._limit is not None:
-                        query += sql.SQL(" LIMIT %s")
+                        query = sql.Composed([query, sql.SQL(" LIMIT %s")])
                         params.append(self._limit)
                     if self._offset is not None:
-                        query += sql.SQL(" OFFSET %s")
+                        query = sql.Composed([query, sql.SQL(" OFFSET %s")])
                         params.append(self._offset)
 
                     cur.execute(query, params)
@@ -247,7 +256,9 @@ class TableQuery:
                     return QueryResult(data=data, count=len(rows))
 
                 elif self._operation == "insert":
-                    payloads = self._payload if isinstance(self._payload, list) else [self._payload]
+                    if not self._payload:
+                        return QueryResult(data=[])
+                    payloads: list[dict[str, Any]] = self._payload if isinstance(self._payload, list) else [self._payload]
                     if not payloads:
                         return QueryResult(data=[])
                     all_keys = list(payloads[0].keys())
@@ -259,7 +270,7 @@ class TableQuery:
                         keys=keys_ident,
                         vals=placeholders
                     )
-                    inserted = []
+                    inserted: list[dict[str, Any]] = []
                     for row in payloads:
                         row_vals = []
                         for k in all_keys:
@@ -269,20 +280,20 @@ class TableQuery:
                             row_vals.append(v)
                         cur.execute(query, row_vals)
                         res = cur.fetchone()
-                        if res:
+                        if res and isinstance(res, dict):
                             inserted.append(res)
                     conn.commit()
                     data = inserted[0] if (self._is_single and inserted) else inserted
                     return QueryResult(data=data, count=len(inserted))
 
                 elif self._operation == "update":
-                    if not self._payload:
+                    if not self._payload or not isinstance(self._payload, dict):
                         return QueryResult(data=[])
-                    set_parts = []
-                    update_params = []
+                    set_parts: list[sql.Composable] = []
+                    update_params: list[Any] = []
                     for k, v in self._payload.items():
                         clean_k = k.strip().strip('"')
-                        set_parts.append(sql.Identifier(clean_k) + sql.SQL(" = %s"))
+                        set_parts.append(sql.Composed([sql.Identifier(clean_k), sql.SQL(" = %s")]))
                         if isinstance(v, (dict, list)):
                             v = json.dumps(v)
                         update_params.append(v)
@@ -307,7 +318,9 @@ class TableQuery:
                     return QueryResult(data=rows)
 
                 elif self._operation == "upsert":
-                    payloads = self._payload if isinstance(self._payload, list) else [self._payload]
+                    if not self._payload:
+                        return QueryResult(data=[])
+                    payloads: list[dict[str, Any]] = self._payload if isinstance(self._payload, list) else [self._payload]
                     if not payloads:
                         return QueryResult(data=[])
                     keys = list(payloads[0].keys())
@@ -318,9 +331,12 @@ class TableQuery:
                     conflict_col = self._on_conflict or keys[0]
                     update_keys = [k for k in keys if k != conflict_col]
                     if update_keys:
-                        update_clause = sql.SQL(" DO UPDATE SET ") + sql.SQL(", ").join(
-                            sql.Identifier(k) + sql.SQL(" = EXCLUDED.") + sql.Identifier(k) for k in update_keys
-                        )
+                        update_clause = sql.Composed([
+                            sql.SQL(" DO UPDATE SET "),
+                            sql.SQL(", ").join(
+                                sql.Composed([sql.Identifier(k), sql.SQL(" = EXCLUDED."), sql.Identifier(k)]) for k in update_keys
+                            )
+                        ])
                     else:
                         update_clause = sql.SQL(" DO NOTHING")
 
@@ -334,7 +350,7 @@ class TableQuery:
                         conflict_target=sql.Identifier(conflict_col),
                         update_clause=update_clause
                     )
-                    upserted = []
+                    upserted: list[dict[str, Any]] = []
                     for row in payloads:
                         row_vals = []
                         for k in keys:
@@ -344,7 +360,7 @@ class TableQuery:
                             row_vals.append(v)
                         cur.execute(query, row_vals)
                         res = cur.fetchone()
-                        if res:
+                        if res and isinstance(res, dict):
                             upserted.append(res)
                     conn.commit()
                     data = upserted[0] if (self._is_single and upserted) else upserted
@@ -374,18 +390,18 @@ class PostgresClient:
                     with conn.cursor() as cur:
                         if self.func_name == "analytics_summary":
                             cur.execute(
-                                "SELECT public.analytics_summary(%s, %s) AS result",
+                                sql.SQL("SELECT public.analytics_summary(%s, %s) AS result"),
                                 (self.params.get("p_company_id"), self.params.get("p_employee_id"))
                             )
                             row = cur.fetchone()
-                            data = row["result"] if row else {}
+                            data = row["result"] if (row and isinstance(row, dict)) else {}
                             return QueryResult(data=data)
 
                         elif self.func_name == "match_policy_chunks":
                             q_emb = self.params.get("p_query_embedding")
                             emb_param = str(q_emb) if q_emb is not None else None
                             cur.execute(
-                                "SELECT * FROM public.match_policy_chunks(%s, %s, %s::vector, %s, %s, %s)",
+                                sql.SQL("SELECT * FROM public.match_policy_chunks(%s, %s, %s::vector, %s, %s, %s)"),
                                 (
                                     self.params.get("p_company_id"),
                                     self.params.get("p_version"),
@@ -400,9 +416,13 @@ class PostgresClient:
                         else:
                             # Generic function call
                             arg_keys = list(self.params.keys())
-                            placeholders = ", ".join(["%s"] * len(arg_keys))
+                            placeholders = sql.SQL(", ").join(sql.SQL("%s") for _ in arg_keys)
                             args = [self.params[k] for k in arg_keys]
-                            cur.execute(f"SELECT * FROM public.{self.func_name}({placeholders})", args)
+                            query = sql.SQL("SELECT * FROM public.{func}({args})").format(
+                                func=sql.Identifier(self.func_name),
+                                args=placeholders
+                            )
+                            cur.execute(query, args)
                             rows = cur.fetchall()
                             return QueryResult(data=rows)
         return RpcCaller(func_name, params)
@@ -481,34 +501,22 @@ def fetch_all_rows(build_query, page_size: int = POSTGREST_PAGE_SIZE, max_rows: 
 
 
 def verify_password(email: str, password: str) -> bool:
-    """Verify password against users table with bcrypt (replaces create_client auth)."""
+    """Verify password against users table with bcrypt."""
     import bcrypt
-
-    db_mod = sys.modules.get("db")
-    if db_mod and getattr(db_mod, "SUPABASE_URL", "set") is None:
-        return False
 
     email = str(email or "").strip().lower()
     if not (email and password):
         return False
 
-    # Legacy hook if tests mock supabase create_client
-    if db_mod and getattr(db_mod, "SUPABASE_URL", None) and "supabase" in sys.modules:
-        sb = sys.modules.get("supabase")
-        if sb and hasattr(sb, "create_client"):
-            try:
-                sb.create_client(db_mod.SUPABASE_URL, getattr(db_mod, "SUPABASE_KEY", ""))
-            except Exception:
-                return False
     try:
         pool = get_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT password_hash FROM public.users WHERE email = %s", (email,))
-                user = cur.fetchone()
-                if not user or not user.get("password_hash"):
+                cur.execute(sql.SQL("SELECT password_hash FROM public.users WHERE email = %s"), (email,))
+                user: Any = cur.fetchone()
+                if not user or not isinstance(user, dict) or not user.get("password_hash"):
                     return False
-                stored_hash = user["password_hash"].encode("utf-8")
+                stored_hash = str(user["password_hash"]).encode("utf-8")
                 return bcrypt.checkpw(password.encode("utf-8"), stored_hash)
     except Exception:
         logger.exception("password verification failed for %s", email)

@@ -48,7 +48,10 @@ def canonical_status(status_value, default: str = "Flagged"):
     return mapping.get(raw, default)
 
 
-def resolve_expense_status(status_value, reason: str = "", amount=None, allowed_limit=None, detected_amount=None, over_limit_by=None):
+from typing import Optional
+
+
+def resolve_expense_status(status_value, reason: Optional[str] = "", amount=None, allowed_limit=None, detected_amount=None, over_limit_by=None):
     base = canonical_status(status_value, "Flagged")
     rs = str(reason or "").strip().lower()
 

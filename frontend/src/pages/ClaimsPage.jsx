@@ -2,14 +2,14 @@ import { useState, useEffect } from "react"
 import axios from "axios"
 import {
   ClipboardList, Plus, RefreshCw, ChevronRight, Clock, CheckCircle2,
-  AlertTriangle, Wallet,
+  AlertTriangle, Wallet, Trash2,
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
-import { formatClaimDate, getClaimDisplayName, normalizeStatus } from "../lib/format"
+import { canDeleteClaim, formatClaimDate, getClaimDisplayName, normalizeStatus } from "../lib/format"
 import {
   Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, StatusBadge, Notice,
+  EmptyState, StatusBadge, Notice, ConfirmDialog,
 } from "../components/ui"
 import CreateClaimModal from "./CreateClaimModal"
 
@@ -32,6 +32,8 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
   const [error, setError] = useState("")
   const [filter, setFilter] = useState("all")
   const [creating, setCreating] = useState(false)
+  const [deletingId, setDeletingId] = useState("")
+  const [confirmClaim, setConfirmClaim] = useState(null)
 
   const load = async () => {
     setLoading(true); setError("")
@@ -62,6 +64,28 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
   }
 
   const open = (claim) => { setCurrent?.(claim); setPage?.("claimDetail") }
+
+  const requestDelete = (e, claim) => {
+    e.stopPropagation()
+    setConfirmClaim(claim)
+  }
+
+  const handleDelete = async () => {
+    if (!confirmClaim) return
+    const target = confirmClaim
+    setDeletingId(target.id)
+    setError("")
+    try {
+      const headers = { Authorization: `Bearer ${await getToken()}` }
+      await axios.delete(`${API}/claims/${target.id}`, { headers, timeout: API_TIMEOUT_MS })
+      setConfirmClaim(null)
+      await load()
+    } catch (err) {
+      setConfirmClaim(null)
+      setError(err.response?.data?.detail || "Could not delete this claim.")
+    }
+    setDeletingId("")
+  }
 
   const by = (s) => claims.filter(c => normalizeStatus(c.status) === s)
   const drafts = by("Draft")
@@ -193,7 +217,34 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
                         <Td align="right" mono>{money(c.total_amount)}</Td>
                         <Td>{formatClaimDate(c)}</Td>
                         <Td align="right">
-                          <ChevronRight size={14} strokeWidth={2} color={THEME.textMuted} />
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                            {canDeleteClaim(c) && (
+                              <button
+                                onClick={(e) => requestDelete(e, c)}
+                                disabled={deletingId === c.id}
+                                title="Delete claim"
+                                aria-label={`Delete ${getClaimDisplayName(c)}`}
+                                style={{
+                                  background: "transparent",
+                                  border: `1px solid ${THEME.border}`,
+                                  borderRadius: 6,
+                                  padding: "4px 8px",
+                                  color: THEME.red,
+                                  cursor: deletingId === c.id ? "not-allowed" : "pointer",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  opacity: deletingId === c.id ? 0.5 : 1,
+                                }}
+                              >
+                                <Trash2 size={12} strokeWidth={2} />
+                                {deletingId === c.id ? "Deleting…" : "Delete"}
+                              </button>
+                            )}
+                            <ChevronRight size={14} strokeWidth={2} color={THEME.textMuted} />
+                          </div>
                         </Td>
                       </tr>
                     )
@@ -212,6 +263,16 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
           onCreate={onCreated}
         />
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmClaim)}
+        title={`Delete "${confirmClaim ? getClaimDisplayName(confirmClaim) : "claim"}"?`}
+        message="This claim will be removed and any attached expenses will return to your unfiled expenses."
+        confirmLabel="Delete Claim"
+        loading={Boolean(confirmClaim && deletingId === confirmClaim.id)}
+        onConfirm={handleDelete}
+        onCancel={() => setConfirmClaim(null)}
+      />
     </div>
   )
 }

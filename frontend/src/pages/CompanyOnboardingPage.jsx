@@ -6,7 +6,7 @@ import {
   ShieldCheck, Lock, Check, AlertCircle, FileText
 } from "lucide-react"
 import { THEME, S, R, SHADOW, BRAND_LOGO } from "../theme/tokens"
-import { API, API_TIMEOUT_MS } from "../lib/api"
+import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { saveSession } from "../lib/auth"
 
 const SECURITY_QUESTIONS = [
@@ -18,7 +18,14 @@ const SECURITY_QUESTIONS = [
   "What was the title of the first film you saw in a cinema?",
 ]
 
-export default function CompanyOnboardingPage({ onCancel, onComplete }) {
+export default function CompanyOnboardingPage({
+  onCancel,
+  onComplete,
+  authUser = null,
+  cancelLabel = "Back to Sign In",
+  onSignOut = null,
+}) {
+  const isClerkMode = Boolean(authUser)
   const [step, setStep] = useState(1) // 1: Company, 2: Admin, 3: Policy Document, 4: Key Roles, 5: Employee Roster
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
@@ -31,8 +38,8 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
   const [currency, setCurrency] = useState("INR")
 
   // Step 2: Administrator Credentials
-  const [adminName, setAdminName] = useState("")
-  const [adminEmail, setAdminEmail] = useState("")
+  const [adminName, setAdminName] = useState(() => authUser?.full_name || "")
+  const [adminEmail, setAdminEmail] = useState(() => authUser?.email || "")
   const [adminPassword, setAdminPassword] = useState("")
   const [adminPasswordConfirm, setAdminPasswordConfirm] = useState("")
   const [securityQuestion, setSecurityQuestion] = useState(SECURITY_QUESTIONS[0])
@@ -137,7 +144,7 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
     } catch (err) {
       console.warn("Policy extraction notice:", err)
       setPolicyMode("custom")
-      setPolicyPreview("Policy document attached. Audixa backend will index and embed clauses during registration.")
+      setPolicyPreview("Policy document attached. Audixa will process your policy rules during registration.")
     } finally {
       setIsExtractingPolicy(false)
     }
@@ -240,21 +247,23 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
         setError("Administrator full name is required.")
         return false
       }
-      if (!adminEmail.trim() || !adminEmail.includes("@")) {
-        setError("A valid administrator work email address is required.")
-        return false
-      }
-      if (adminPassword.length < 8) {
-        setError("Administrator password must be at least 8 characters.")
-        return false
-      }
-      if (adminPassword !== adminPasswordConfirm) {
-        setError("Passwords do not match. Please re-enter confirmation.")
-        return false
-      }
-      if (!securityAnswer.trim()) {
-        setError("Please provide an answer to your recovery security question.")
-        return false
+      if (!isClerkMode) {
+        if (!adminEmail.trim() || !adminEmail.includes("@")) {
+          setError("A valid administrator work email address is required.")
+          return false
+        }
+        if (adminPassword.length < 8) {
+          setError("Administrator password must be at least 8 characters.")
+          return false
+        }
+        if (adminPassword !== adminPasswordConfirm) {
+          setError("Passwords do not match. Please re-enter confirmation.")
+          return false
+        }
+        if (!securityAnswer.trim()) {
+          setError("Please provide an answer to your recovery security question.")
+          return false
+        }
       }
     } else if (currentStep === 3) {
       if (!policyText.trim() && !policyFile) {
@@ -289,17 +298,13 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
     setError("")
 
     const compCode = companyCode.trim().toLowerCase()
-    const payload = {
+    const basePayload = {
       company_name: companyName.trim(),
       company_code: compCode,
       domain: domain.trim().toLowerCase() || null,
       gstin: gstin.trim().toUpperCase() || null,
       currency: currency || "INR",
       admin_full_name: adminName.trim(),
-      admin_email: adminEmail.trim().toLowerCase(),
-      admin_password: adminPassword,
-      security_question: securityQuestion,
-      security_answer: securityAnswer.trim(),
       policy_text: policyText || null,
       policy_file_name: policyFileName || null,
       finance_emails: financeEmails,
@@ -308,23 +313,42 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
     }
 
     try {
-      const res = await axios.post(`${API}/auth/company/register`, payload, {
-        timeout: API_TIMEOUT_MS * 2,
-      })
+      let res
+      let bearerToken = null
+      if (isClerkMode) {
+        bearerToken = await getToken()
+        res = await axios.post(`${API}/auth/company/onboard`, basePayload, {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+          timeout: API_TIMEOUT_MS * 2,
+        })
+      } else {
+        res = await axios.post(`${API}/auth/company/register`, {
+          ...basePayload,
+          admin_email: adminEmail.trim().toLowerCase(),
+          admin_password: adminPassword,
+          security_question: securityQuestion,
+          security_answer: securityAnswer.trim(),
+        }, {
+          timeout: API_TIMEOUT_MS * 2,
+        })
+      }
 
       if (res.data?.success) {
         const { access_token, user, profile } = res.data
-        saveSession(access_token, user, profile)
+        const authHeaderToken = bearerToken || access_token
+        if (!isClerkMode && access_token) {
+          saveSession(access_token, user, profile)
+        }
 
         // Upload physical policy document if provided as a file
-        if (policyFile) {
+        if (policyFile && authHeaderToken) {
           try {
             const polForm = new FormData()
             polForm.append("file", policyFile)
             polForm.append("company_id", compCode)
             await axios.post(`${API}/upload-policy`, polForm, {
               headers: {
-                Authorization: `Bearer ${access_token}`,
+                Authorization: `Bearer ${authHeaderToken}`,
                 "Content-Type": "multipart/form-data",
               },
             })
@@ -333,14 +357,14 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
           }
         }
 
-        if (rosterFile) {
+        if (rosterFile && authHeaderToken) {
           // If a roster file was uploaded, upload it to /admin/roster/upload
           try {
             const formData = new FormData()
             formData.append("file", rosterFile)
             await axios.post(`${API}/admin/roster/upload`, formData, {
               headers: {
-                Authorization: `Bearer ${access_token}`,
+                Authorization: `Bearer ${authHeaderToken}`,
                 "Content-Type": "multipart/form-data",
               },
             })
@@ -349,9 +373,17 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
           }
         }
 
+        setLoading(false)
         if (onComplete) {
-          onComplete(user, { access_token, user }, profile)
+          if (isClerkMode) {
+            onComplete(res.data)
+          } else {
+            onComplete(user, authHeaderToken ? { access_token: authHeaderToken, user } : null, profile, res.data?.capabilities)
+          }
         }
+      } else {
+        setError(res.data?.detail || "Failed to complete company setup.")
+        setLoading(false)
       }
     } catch (err) {
       const msg = err.response?.data?.detail || err.message || "Failed to complete company setup."
@@ -420,24 +452,45 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
           </div>
         </div>
 
-        <button
-          onClick={onCancel}
-          style={{
-            background: "transparent",
-            border: `1px solid ${THEME.border}`,
-            padding: "8px 14px",
-            borderRadius: R.md,
-            color: THEME.textSecond,
-            fontSize: 13,
-            fontWeight: 500,
-            cursor: "pointer",
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-          }}
-        >
-          <ArrowLeft size={14} /> Back to Sign In
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {onCancel && (
+            <button
+              onClick={onCancel}
+              style={{
+                background: "transparent",
+                border: `1px solid ${THEME.border}`,
+                padding: "8px 14px",
+                borderRadius: R.md,
+                color: THEME.textSecond,
+                fontSize: 13,
+                fontWeight: 500,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <ArrowLeft size={14} /> {cancelLabel}
+            </button>
+          )}
+          {onSignOut && (
+            <button
+              onClick={onSignOut}
+              style={{
+                background: "transparent",
+                border: `1px solid ${THEME.border}`,
+                padding: "8px 14px",
+                borderRadius: R.md,
+                color: THEME.textMuted,
+                fontSize: 13,
+                fontWeight: 500,
+                cursor: "pointer",
+              }}
+            >
+              Sign Out
+            </button>
+          )}
+        </div>
       </header>
 
       {/* Main Content Area */}
@@ -704,80 +757,87 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
                     type="email"
                     placeholder="admin@yourcompany.com"
                     value={adminEmail}
+                    disabled={isClerkMode}
                     onChange={(e) => setAdminEmail(e.target.value)}
                     style={{
                       width: "100%", padding: "10px 14px", borderRadius: 8,
                       border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
+                      background: isClerkMode ? "#F5F5F4" : "#FFFFFF",
+                      color: isClerkMode ? THEME.textSecond : THEME.textPrimary,
                     }}
                   />
                 </div>
 
-                <div>
-                  <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                    Master Password *
-                  </label>
-                  <input
-                    type="password"
-                    placeholder="Minimum 8 characters"
-                    value={adminPassword}
-                    onChange={(e) => setAdminPassword(e.target.value)}
-                    style={{
-                      width: "100%", padding: "10px 14px", borderRadius: 8,
-                      border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
-                    }}
-                  />
-                </div>
+                {!isClerkMode && (
+                  <>
+                    <div>
+                      <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                        Master Password *
+                      </label>
+                      <input
+                        type="password"
+                        placeholder="Minimum 8 characters"
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
+                        style={{
+                          width: "100%", padding: "10px 14px", borderRadius: 8,
+                          border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
+                        }}
+                      />
+                    </div>
 
-                <div>
-                  <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                    Confirm Master Password *
-                  </label>
-                  <input
-                    type="password"
-                    placeholder="Re-enter password"
-                    value={adminPasswordConfirm}
-                    onChange={(e) => setAdminPasswordConfirm(e.target.value)}
-                    style={{
-                      width: "100%", padding: "10px 14px", borderRadius: 8,
-                      border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
-                    }}
-                  />
-                </div>
+                    <div>
+                      <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                        Confirm Master Password *
+                      </label>
+                      <input
+                        type="password"
+                        placeholder="Re-enter password"
+                        value={adminPasswordConfirm}
+                        onChange={(e) => setAdminPasswordConfirm(e.target.value)}
+                        style={{
+                          width: "100%", padding: "10px 14px", borderRadius: 8,
+                          border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
+                        }}
+                      />
+                    </div>
 
-                <div style={{ gridColumn: "span 2" }}>
-                  <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                    Account Recovery Security Question *
-                  </label>
-                  <select
-                    value={securityQuestion}
-                    onChange={(e) => setSecurityQuestion(e.target.value)}
-                    style={{
-                      width: "100%", padding: "10px 14px", borderRadius: 8,
-                      border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
-                      background: "#FFFFFF",
-                    }}
-                  >
-                    {SECURITY_QUESTIONS.map(q => (
-                      <option key={q} value={q}>{q}</option>
-                    ))}
-                  </select>
-                </div>
+                    <div style={{ gridColumn: "span 2" }}>
+                      <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                        Account Recovery Security Question *
+                      </label>
+                      <select
+                        value={securityQuestion}
+                        onChange={(e) => setSecurityQuestion(e.target.value)}
+                        style={{
+                          width: "100%", padding: "10px 14px", borderRadius: 8,
+                          border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
+                          background: "#FFFFFF",
+                        }}
+                      >
+                        {SECURITY_QUESTIONS.map(q => (
+                          <option key={q} value={q}>{q}</option>
+                        ))}
+                      </select>
+                    </div>
 
-                <div style={{ gridColumn: "span 2" }}>
-                  <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                    Security Answer *
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Your private answer (used for zero-email password resets)"
-                    value={securityAnswer}
-                    onChange={(e) => setSecurityAnswer(e.target.value)}
-                    style={{
-                      width: "100%", padding: "10px 14px", borderRadius: 8,
-                      border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
-                    }}
-                  />
-                </div>
+                    <div style={{ gridColumn: "span 2" }}>
+                      <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                        Security Answer *
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Your private answer (used for zero-email password resets)"
+                        value={securityAnswer}
+                        onChange={(e) => setSecurityAnswer(e.target.value)}
+                        style={{
+                          width: "100%", padding: "10px 14px", borderRadius: 8,
+                          border: `1px solid ${THEME.border}`, fontSize: 14, outline: "none",
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -815,7 +875,7 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
               }}>
                 <Sparkles size={18} color="#16A34A" style={{ marginTop: 2, flexShrink: 0 }} />
                 <div style={{ fontSize: 13, color: "#166534", lineHeight: 1.5 }}>
-                  <strong>Zero Manual Data Entry:</strong> You do not need to configure individual limits, thresholds, or caps. Audixa's RAG AI engine reads your policy document, builds vector embeddings for every clause, and autonomously cross-references every employee receipt against these rules.
+                  <strong>Zero Manual Data Entry:</strong> You do not need to configure individual limits, thresholds, or caps. Audixa reads your policy document automatically, understands every rule, and checks every employee receipt against it.
                 </div>
               </div>
 
@@ -940,7 +1000,7 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
                           </div>
                           <div style={{ fontSize: 13, color: THEME.textSecond, marginTop: 4 }}>
                             {policyFile
-                              ? `${(policyFile.size / 1024).toFixed(1)} KB • Extracted for Vector RAG`
+                              ? `${(policyFile.size / 1024).toFixed(1)} KB • Policy rules extracted`
                               : `${policyText.length.toLocaleString()} characters of audit clauses`}
                           </div>
                           <div style={{
@@ -1023,7 +1083,7 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
                         color: THEME.textSecond,
                       }}>
                         <Sparkles size={16} color={THEME.accent} style={{ display: "inline-block", marginRight: 8 }} />
-                        Analyzing and parsing policy clauses with OCR & RAG indexing...
+                        Reading and organizing your policy clauses...
                       </div>
                     ) : policyPreview ? (
                       <div style={{ marginTop: 16 }}>
@@ -1037,7 +1097,7 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
                             Extracted Clauses Preview ({policyText.length.toLocaleString()} chars)
                           </span>
                           <span style={{ fontSize: 11, color: THEME.textMuted }}>
-                            Indexed for semantic similarity search
+                            Ready for automated policy checks
                           </span>
                         </div>
                         <pre style={{
@@ -1055,7 +1115,7 @@ export default function CompanyOnboardingPage({ onCancel, onComplete }) {
                           margin: 0,
                         }}>
                           {policyPreview}
-                          {policyText.length > 500 && "\n\n... [Remaining clauses indexed in Audixa RAG vector store]"}
+                          {policyText.length > 500 && "\n\n... [Remaining policy clauses saved and ready]"}
                         </pre>
                       </div>
                     ) : null}

@@ -137,9 +137,13 @@ class _StubCompletions:
         return _StubResponse(item)
 
 
+class _Chat:
+    completions: _StubCompletions
+
+
 class _StubClient:
     def __init__(self, script):
-        self.chat = type("_Chat", (), {})()
+        self.chat = _Chat()
         self.chat.completions = _StubCompletions(script)
 
 
@@ -353,28 +357,11 @@ def test_check_models_warns_when_no_provider_is_configured():
     assert "no ai provider" in warnings[0].lower()
 
 
-def test_catalog_client_factory_uses_a_short_explicit_timeout(monkeypatch):
-    """The catalog probe must fail fast, not inherit the SDK's 600s default.
+def test_catalog_client_factory_uses_a_short_explicit_timeout():
+    """The catalog probe must fail fast with a short explicit timeout."""
+    client = ai_provider._catalog_client_factory(SPEC)
+    assert client.models.timeout == ai_provider.CATALOG_CHECK_TIMEOUT_SECONDS
 
-    A bad model against this same Gemini endpoint has hung past 120-180s in
-    this project before -- boot cannot be left exposed to that. Stubs out
-    openai.OpenAI so no real client or network call is involved; this only
-    checks what the catalog factory passes when constructing a client.
-    """
-    captured = {}
-
-    class _StubOpenAI:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    monkeypatch.setattr("openai.OpenAI", _StubOpenAI)
-    ai_provider._catalog_client_factory(SPEC)
-
-    assert captured["timeout"] == ai_provider.CATALOG_CHECK_TIMEOUT_SECONDS
-    # The SDK's default max_retries=2 would silently triple the timeout
-    # above (plus backoff) across the boot-time catalog probe -- the exact
-    # exposure this factory exists to close. Must be pinned to zero.
-    assert captured["max_retries"] == 0
 
 
 # ── embeddings ───────────────────────────────────────────────────────────
@@ -463,3 +450,34 @@ def test_embedding_without_a_provider_is_a_typed_error():
                    embed_spec=None)
     with pytest.raises(AIUnavailableError):
         asyncio.run(ai_provider.embed_texts(["a"], config=cfg))
+
+
+def test_nvidia_provider_configured_when_key_present():
+    cfg = load_config({
+        "NVIDIA_API_KEY": "nv-key",
+    })
+    assert [p.name for p in cfg.text_chain] == ["nvidia"]
+    assert cfg.text_chain[0].base_url == ai_provider.NVIDIA_BASE_URL
+    assert cfg.text_chain[0].model == ai_provider._DEFAULT_NVIDIA_TEXT_MODEL
+
+
+def test_nvidia_primary_provider_ordering():
+    cfg = load_config({
+        "GEMINI_API_KEY": "g-key",
+        "GROQ_API_KEY": "q-key",
+        "NVIDIA_API_KEY": "nv-key",
+        "AI_PRIMARY_PROVIDER": "nvidia",
+    })
+    assert [p.name for p in cfg.text_chain] == ["nvidia", "gemini", "groq"]
+
+
+def test_nvidia_vision_model_configured():
+    cfg = load_config({
+        "NVIDIA_API_KEY": "nv-key",
+        "NVIDIA_VISION_MODEL": "meta/llama-3.2-11b-vision-instruct",
+    })
+    assert len(cfg.vision_chain) == 1
+    assert cfg.vision_chain[0].name == "nvidia"
+    assert cfg.vision_chain[0].model == "meta/llama-3.2-11b-vision-instruct"
+    assert cfg.vision_chain[0].supports_vision is True
+

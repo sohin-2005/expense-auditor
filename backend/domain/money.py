@@ -76,7 +76,7 @@ def infer_currency_code(raw_currency, raw_amount):
     return "USD"
 
 
-def lookup_fx_rate(currency: str, on_date: str | None):
+def lookup_fx_rate(currency: str | None, on_date: str | None):
     """Rate converting `currency` into BASE_CURRENCY on a given date.
 
     Returns (rate, rate_date) or (None, None) when no rate is on file. None

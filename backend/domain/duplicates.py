@@ -1,7 +1,13 @@
+from typing import Any, Optional
 from db import db
 
 
-def find_potential_duplicate(employee_id: str, vendor: str, amount, tx_date: str):
+def find_potential_duplicate(
+    employee_id: Optional[str],
+    vendor: Optional[str],
+    amount: Any,
+    tx_date: Optional[str]
+):
     """Detect a likely duplicate: same user, same amount (±0.01), same vendor or same date."""
     try:
         amt = float(amount or 0)

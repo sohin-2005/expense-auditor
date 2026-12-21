@@ -26,9 +26,10 @@ def sync_claim_status_totals(claim_id: str):
         current = []
     status_now = str(current[0].get("status") if current else "Draft")
 
-    update = {"total_amount": total}
-    if status_now in ("Draft", ""):
-        update["status"] = derive_claim_status(items)
+    from typing import Any
+    update: dict[str, Any] = {"total_amount": total}
+    if status_now == "":
+        update["status"] = "Draft"
 
     updated = db().table("claims").update(update).eq("id", claim_id).execute()
     claim_status = update.get("status", status_now)

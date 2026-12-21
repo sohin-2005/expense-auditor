@@ -247,6 +247,9 @@ def reconcile_payout_batch(
 
     for item in settlements:
         cid = item.get("claim_id")
+        if not cid:
+            continue
+        cid = str(cid)
         utr = str(item.get("utr") or "").strip()
         st = str(item.get("status") or "paid").lower()
         reason = item.get("reason")

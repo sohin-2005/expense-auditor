@@ -1,4 +1,4 @@
-import { getToken as getStoredToken } from "./auth"
+
 
 // Backend address and session-token accessor
 const isLocalHost = typeof window !== "undefined" && ["localhost", "127.0.0.1"].includes(window.location.hostname)
@@ -10,19 +10,9 @@ export const API_CONFIG_ERROR = !API
   ? "Backend API is not configured. Set VITE_API_URL in your environment and restart."
   : ""
 
-let cachedSession = null
-export const rememberSession = (session) => { cachedSession = session ?? null }
-
 export const SPLASH_FLOOR_MS = 500
-const SESSION_EXPIRED_MESSAGE = "Your session has expired. Please sign in again."
-
-export const getToken = async () => {
-  if (cachedSession?.access_token) {
-    return cachedSession.access_token
-  }
-  const token = getStoredToken()
-  if (!token) {
-    throw new Error(SESSION_EXPIRED_MESSAGE)
-  }
+export async function getToken() {
+  const token = await window.Clerk?.session?.getToken()
+  if (!token) throw new Error("Please sign in again.")
   return token
 }

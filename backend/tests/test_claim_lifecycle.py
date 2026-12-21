@@ -139,3 +139,101 @@ def test_submitting_an_empty_claim_is_refused(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         claim_routes.submit_claim(claim_id="c1", principal=principal)
     assert exc.value.status_code == 400
+
+
+def test_delete_draft_claim(monkeypatch):
+    import routers.claims as claim_routes
+    import deps
+    from fastapi import HTTPException
+
+    detached = []
+    deleted = []
+
+    class _Q:
+        def __init__(self, table):
+            self.table = table
+        def select(self, *a, **k): return self
+        def update(self, payload):
+            if self.table == "expenses":
+                detached.append(payload)
+            return self
+        def delete(self):
+            if self.table == "claims":
+                deleted.append(True)
+            return self
+        def eq(self, *a, **k): return self
+        def execute(self): return type("R", (), {"data": []})()
+
+    monkeypatch.setattr(claim_routes, "db",
+                        lambda: type("DB", (), {"table": lambda s, n: _Q(n)})())
+    monkeypatch.setattr(claim_routes, "load_own_claim", lambda cid, p: {"id": cid, "status": "Draft"})
+
+    class _U:
+        id = "11111111-1111-1111-1111-111111111111"
+    principal = deps.Principal(_U(), {"id": _U.id, "role": "employee", "company_id": "acme"})
+
+    res = claim_routes.delete_claim(claim_id="c1", principal=principal)
+    assert res["success"] is True
+    assert len(deleted) == 1
+    assert len(detached) == 1
+    assert detached[0] == {"claim_id": None}
+
+
+def test_cannot_delete_submitted_or_approved_claim(monkeypatch):
+    import routers.claims as claim_routes
+    import deps
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(claim_routes, "load_own_claim", lambda cid, p: {"id": cid, "status": "Approved"})
+
+    class _U:
+        id = "11111111-1111-1111-1111-111111111111"
+    principal = deps.Principal(_U(), {"id": _U.id, "role": "employee", "company_id": "acme"})
+
+    with pytest.raises(HTTPException) as exc:
+        claim_routes.delete_claim(claim_id="c1", principal=principal)
+    assert exc.value.status_code == 400
+    assert "immutable financial audit trail" in exc.value.detail
+
+
+@pytest.mark.parametrize("claim_row", [
+    {"id": "c1", "status": "Flagged", "current_lane": "draft", "submitted_at": None},
+    {"id": "c1", "status": "PendingManager", "submitted_at": "2026-12-21T10:00:00"},
+    {"id": "c1", "status": "PendingFinance", "submitted_at": "2026-12-21T10:00:00"},
+    {"id": "c1", "status": "Rejected", "submitted_at": "2026-12-21T10:00:00"},
+])
+def test_delete_applied_non_approved_claims(monkeypatch, claim_row):
+    import routers.claims as claim_routes
+    import deps
+
+    detached = []
+    deleted = []
+
+    class _Q:
+        def __init__(self, table):
+            self.table = table
+        def select(self, *a, **k): return self
+        def update(self, payload):
+            if self.table == "expenses":
+                detached.append(payload)
+            return self
+        def delete(self):
+            if self.table == "claims":
+                deleted.append(True)
+            return self
+        def eq(self, *a, **k): return self
+        def execute(self): return type("R", (), {"data": []})()
+
+    monkeypatch.setattr(claim_routes, "db",
+                        lambda: type("DB", (), {"table": lambda s, n: _Q(n)})())
+    monkeypatch.setattr(claim_routes, "load_own_claim", lambda cid, p: claim_row)
+
+    class _U:
+        id = "11111111-1111-1111-1111-111111111111"
+    principal = deps.Principal(_U(), {"id": _U.id, "role": "employee", "company_id": "acme"})
+
+    res = claim_routes.delete_claim(claim_id="c1", principal=principal)
+    assert res["success"] is True
+    assert len(deleted) == 1
+    assert detached == [{"claim_id": None}]
+

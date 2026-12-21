@@ -129,3 +129,36 @@ def test_unexpected_error_raises_500_without_leaking_internal_detail(monkeypatch
     assert "password" not in exc_info.value.detail
     assert "prod_admin" not in exc_info.value.detail
     assert "Receipt processing failed unexpectedly" in exc_info.value.detail
+
+
+def test_uploaded_receipt_above_500_passes_receipt_mandatory_threshold(monkeypatch):
+    """extract_receipt attaches receipt_url/image_url before running rules so >500 receipts are not falsely flagged."""
+    async def _fake_ai(*args, **kwargs):
+        return {
+            "merchant_name": "IndiGo Airlines",
+            "date": "2026-12-20",
+            "total_amount": 6688.50,
+            "currency": "INR",
+            "category": "Airfare",
+            "expense_type": "Airfare",
+            "has_alcohol": False,
+            "line_items": [{"description": "Base Airfare", "amount": 5400.0, "is_alcohol": False}],
+            "supplier_gstin": "27AAACB1234F1Z5",
+            "cgst": 159.25,
+            "sgst": 159.25,
+            "readable": True,
+        }
+
+    monkeypatch.setattr(expense_routes, "call_ai_json", _fake_ai)
+    monkeypatch.setattr(expense_routes, "check_receipt_duplicates", lambda *a, **k: (False, None, None))
+    monkeypatch.setattr(expense_routes, "apply_fx", lambda exp: exp)
+    monkeypatch.setattr(expense_routes, "insert_row", lambda table, payload, what: None)
+    monkeypatch.setattr(expense_routes, "register_receipt_file", lambda **kwargs: None)
+
+    up = _upload("ticket.png", "image/png")
+    resp = _run_extract(up)
+
+    assert resp["success"] is True
+    assert resp["data"]["status"] == "Approved"
+    rule_results = {r["rule_id"]: r for r in resp["data"]["audit"]["rule_results"]}
+    assert rule_results["receipt-mandatory-threshold"]["passed"] is True

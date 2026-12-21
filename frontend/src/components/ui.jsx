@@ -1,4 +1,5 @@
-import { forwardRef } from "react"
+import { forwardRef, useEffect } from "react"
+import { AlertTriangle } from "lucide-react"
 import { STATUS_STYLES, normalizeStatus } from "../lib/format"
 import { THEME, S, R, T, SHADOW, roleStyle, primaryBtnStyle } from "../theme/tokens"
 
@@ -221,5 +222,94 @@ export const Notice = ({ tone = "info", children }) => {
       borderRadius: `0 ${R.sm}px ${R.sm}px 0`, padding: `${S.sm}px ${S.md}px`,
       ...T.body, color: THEME.textPrimary, marginBottom: S.md,
     }}>{children}</div>
+  )
+}
+
+export const ConfirmDialog = ({
+  open,
+  title = "Confirm action",
+  message,
+  confirmLabel = "Delete",
+  cancelLabel = "Cancel",
+  loading = false,
+  onConfirm,
+  onCancel,
+}) => {
+  useEffect(() => {
+    if (!open) return undefined
+    const onKey = (e) => {
+      if (e.key === "Escape" && !loading) onCancel?.()
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [open, loading, onCancel])
+
+  if (!open) return null
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-dialog-title"
+      onClick={() => { if (!loading) onCancel?.() }}
+      style={{
+        position: "fixed", inset: 0, zIndex: 1200,
+        background: "rgba(31, 14, 6, 0.42)",
+        backdropFilter: "blur(3px)",
+        display: "flex", alignItems: "center", justifyContent: "center",
+        padding: S.md,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: "100%", maxWidth: 420,
+          background: THEME.surface,
+          border: `1px solid ${THEME.border}`,
+          borderRadius: R.lg,
+          boxShadow: SHADOW.overlay,
+          padding: S.lg,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "flex-start", gap: S.md }}>
+          <div style={{
+            width: 38, height: 38, borderRadius: R.md, flexShrink: 0,
+            background: THEME.redDim, color: THEME.red,
+            display: "flex", alignItems: "center", justifyContent: "center",
+          }}>
+            <AlertTriangle size={18} strokeWidth={2} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <h3
+              id="confirm-dialog-title"
+              style={{ margin: 0, fontSize: 15.5, fontWeight: 700, color: THEME.textPrimary }}
+            >
+              {title}
+            </h3>
+            {message && (
+              <p style={{ margin: "6px 0 0", fontSize: 13, lineHeight: 1.5, color: THEME.textSecond }}>
+                {message}
+              </p>
+            )}
+          </div>
+        </div>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: S.sm, marginTop: S.lg }}>
+          <Button variant="secondary" disabled={loading} onClick={onCancel}>
+            {cancelLabel}
+          </Button>
+          <Button
+            variant="danger"
+            disabled={loading}
+            onClick={onConfirm}
+            style={{
+              background: THEME.red, color: "#ffffff",
+              borderColor: THEME.red,
+            }}
+          >
+            {loading ? "Deleting…" : confirmLabel}
+          </Button>
+        </div>
+      </div>
+    </div>
   )
 }

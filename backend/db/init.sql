@@ -369,3 +369,212 @@ values
   ('USD', 'CAD', current_date, 0.7400, 'seed'),
   ('USD', 'AUD', current_date, 0.6500, 'seed')
 on conflict (base_currency, currency, rate_date) do nothing;
+
+-- ── 008: Automation Blueprint ─────────────────────────────────────
+alter table public.profiles
+  add column if not exists manager_id uuid references public.profiles(id) on delete set null,
+  add column if not exists grade text default 'L3',
+  add column if not exists default_cost_center text,
+  add column if not exists home_city_tier text default 'Tier-1';
+
+create index if not exists idx_profiles_manager_id on public.profiles(manager_id);
+create index if not exists idx_profiles_company_grade on public.profiles(company_id, grade);
+
+alter table public.claims
+  add column if not exists department text,
+  add column if not exists cost_center text,
+  add column if not exists project_code text,
+  add column if not exists risk_score int default 0,
+  add column if not exists risk_band text default 'Low',
+  add column if not exists current_lane text default 'auto',
+  add column if not exists is_sampled boolean default false;
+
+alter table public.expenses
+  add column if not exists approved_amount numeric,
+  add column if not exists fx_rate numeric(18, 6),
+  add column if not exists amount_inr numeric(14, 2),
+  add column if not exists trip_id uuid references public.travel_plans(id) on delete set null,
+  add column if not exists gst jsonb,
+  add column if not exists risk_score int default 0,
+  add column if not exists audit jsonb;
+
+create index if not exists idx_expenses_trip_id on public.expenses(trip_id);
+
+create table if not exists public.policy_versions (
+  id               uuid primary key default gen_random_uuid(),
+  company_id       text not null,
+  version          int not null,
+  source_file_path text,
+  status           text not null default 'draft' check (status in ('draft', 'active', 'retired')),
+  activated_at     timestamptz,
+  created_at       timestamptz not null default now(),
+  unique (company_id, version)
+);
+
+create table if not exists public.policy_rules (
+  id                uuid primary key default gen_random_uuid(),
+  policy_version_id uuid not null references public.policy_versions(id) on delete cascade,
+  rule_key          text not null,
+  rule              jsonb not null,
+  source_clause     text,
+  reviewed_by       uuid references public.profiles(id),
+  review_status     text not null default 'approved' check (review_status in ('pending', 'approved', 'rejected')),
+  created_at        timestamptz not null default now()
+);
+
+create index if not exists idx_policy_rules_version on public.policy_rules(policy_version_id);
+create index if not exists idx_policy_rules_key on public.policy_rules(rule_key);
+
+create table if not exists public.approval_rules (
+  id          uuid primary key default gen_random_uuid(),
+  company_id  text not null,
+  min_amount  numeric not null default 0,
+  max_amount  numeric,
+  risk_band   text not null check (risk_band in ('Low', 'Medium', 'High')),
+  steps       jsonb not null,
+  created_at  timestamptz not null default now()
+);
+
+create index if not exists idx_approval_rules_lookup on public.approval_rules(company_id, risk_band);
+
+create table if not exists public.trip_approvals (
+  id             uuid primary key default gen_random_uuid(),
+  travel_plan_id uuid not null references public.travel_plans(id) on delete cascade,
+  envelope       jsonb not null,
+  approved_by    uuid references public.profiles(id),
+  status         text not null default 'approved',
+  approved_at    timestamptz not null default now()
+);
+
+create index if not exists idx_trip_approvals_plan on public.trip_approvals(travel_plan_id);
+
+create table if not exists public.approval_steps (
+  id            uuid primary key default gen_random_uuid(),
+  claim_id      uuid not null references public.claims(id) on delete cascade,
+  step_order    int not null default 1,
+  approver_role text not null check (approver_role in ('manager', 'finance', 'senior_mgmt')),
+  approver_id   uuid references public.profiles(id),
+  decision      text not null default 'pending' check (decision in ('pending', 'approved', 'returned', 'rejected')),
+  comment       text,
+  due_at        timestamptz,
+  decided_at    timestamptz,
+  created_at    timestamptz not null default now()
+);
+
+create index if not exists idx_approval_steps_claim on public.approval_steps(claim_id, step_order);
+create index if not exists idx_approval_steps_approver on public.approval_steps(approver_id, decision);
+
+create table if not exists public.claim_events (
+  id          bigserial primary key,
+  claim_id    uuid not null references public.claims(id) on delete cascade,
+  expense_id  uuid references public.expenses(id) on delete set null,
+  actor_type  text not null check (actor_type in ('user', 'system', 'ai')),
+  actor_id    text,
+  event       text not null,
+  from_state  text,
+  to_state    text,
+  payload     jsonb,
+  created_at  timestamptz not null default now()
+);
+
+create index if not exists idx_claim_events_claim on public.claim_events(claim_id, created_at desc);
+create index if not exists idx_claim_events_expense on public.claim_events(expense_id);
+
+create table if not exists public.receipt_files (
+  id           uuid primary key default gen_random_uuid(),
+  expense_id   uuid references public.expenses(id) on delete cascade,
+  company_id   text not null default 'default',
+  storage_path text not null,
+  sha256       text not null,
+  phash        text,
+  mime         text,
+  size_bytes   int,
+  created_at   timestamptz not null default now()
+);
+
+create index if not exists idx_receipt_files_sha256 on public.receipt_files(sha256);
+create index if not exists idx_receipt_files_company_phash on public.receipt_files(company_id, phash);
+create index if not exists idx_receipt_files_expense on public.receipt_files(expense_id);
+
+create table if not exists public.payout_batches (
+  id                uuid primary key default gen_random_uuid(),
+  company_id        text not null default 'default',
+  batch_number      text unique not null,
+  status            text not null default 'draft' check (status in ('draft', 'prepared', 'released', 'reconciled')),
+  total_amount_inr  numeric(14, 2) not null default 0,
+  claim_count       int not null default 0,
+  prepared_by       uuid references public.profiles(id),
+  released_by       uuid references public.profiles(id),
+  file_path         text,
+  prepared_at       timestamptz,
+  released_at       timestamptz,
+  created_at        timestamptz not null default now()
+);
+
+create index if not exists idx_payout_batches_company on public.payout_batches(company_id, created_at desc);
+
+create table if not exists public.payouts (
+  id              uuid primary key default gen_random_uuid(),
+  batch_id        uuid not null references public.payout_batches(id) on delete cascade,
+  claim_id        uuid not null references public.claims(id) on delete cascade,
+  amount_inr      numeric(14, 2) not null,
+  utr             text,
+  status          text not null default 'scheduled' check (status in ('scheduled', 'paid', 'failed')),
+  failure_reason  text,
+  paid_at         timestamptz,
+  created_at      timestamptz not null default now()
+);
+
+create index if not exists idx_payouts_batch on public.payouts(batch_id);
+create index if not exists idx_payouts_claim on public.payouts(claim_id);
+create index if not exists idx_payouts_utr on public.payouts(utr);
+
+-- ── 009: Company Onboarding & Roster ──────────────────────────────
+create table if not exists public.companies (
+  id           text primary key,
+  name         text not null,
+  domain       text,
+  gstin        text,
+  currency     text not null default 'INR',
+  created_by   uuid references public.users(id) on delete set null,
+  settings     jsonb not null default '{}'::jsonb,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now()
+);
+
+insert into public.companies (id, name, currency, settings)
+values ('default', 'Default Organization', 'INR', '{"auto_approval_limit": 2000, "receipt_mandatory_limit": 500, "mileage_rate_inr": 12}'::jsonb)
+on conflict (id) do nothing;
+
+create table if not exists public.company_roster (
+  id               uuid primary key default gen_random_uuid(),
+  company_id       text not null references public.companies(id) on delete cascade,
+  employee_id_code text,
+  email            text not null,
+  full_name        text not null,
+  role             text not null default 'employee' check (role in ('employee', 'manager', 'finance', 'admin')),
+  department       text,
+  status           text not null default 'active' check (status in ('active', 'invited', 'deactivated')),
+  user_id          uuid references public.users(id) on delete set null,
+  temp_password    text,
+  created_at       timestamptz not null default now(),
+  constraint uq_company_roster_email unique (company_id, email)
+);
+
+create index if not exists idx_company_roster_company on public.company_roster(company_id);
+create index if not exists idx_company_roster_email on public.company_roster(lower(email));
+create index if not exists idx_company_roster_code on public.company_roster(company_id, employee_id_code);
+
+alter table public.users
+  add column if not exists must_set_password boolean not null default false;
+
+alter table public.profiles
+  add column if not exists department text,
+  add column if not exists employee_id_code text;
+
+create index if not exists idx_profiles_employee_code on public.profiles(company_id, employee_id_code);
+
+-- ── 010: Receipt line items & alcohol flag on expenses ────────────
+alter table public.expenses
+  add column if not exists has_alcohol boolean not null default false,
+  add column if not exists line_items  jsonb not null default '[]'::jsonb;

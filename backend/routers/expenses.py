@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 import base64
 from datetime import datetime
@@ -8,7 +9,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Respons
 from ai_provider import AIUnavailableError, TEXT, VISION, call_ai_json
 from config import AUDIT_MAX_TOKENS, OCR_MAX_TOKENS, RECEIPT_PDF_MAX_PAGES, RECEIPT_PDF_TEXT_MAX_CHARS, RECEIPT_URL_TTL_SECONDS
 from db import db, fetch_all_rows, insert_row, offload
-from deps import (Principal, get_current_user, get_principal, load_own_claim,
+from deps import (Principal, get_current_user, get_principal, load_claim_in_company, load_own_claim,
                   require_submitter)
 from domain.duplicates import apply_duplicate_check
 from domain import mileage
@@ -67,31 +68,43 @@ async def extract_receipt(
         # Save the original upload to storage volume
         image_url = await offload(store_receipt, content, file.filename or "receipt", mime)
 
-        # OCR Prompt with India GSTIN and Tax Breakdowns (§8)
+        # OCR Prompt with India GSTIN, Line Items, and Prohibited Spend Detection (§8 & §6.2)
         ocr_prompt = """Extract receipt info as JSON:
 {
-  merchant_name,
-  date,
-  total_amount,
-  currency,
-  category,
-  expense_type,
-  payment_type,
-  city,
-  invoice_number,
-  supplier_gstin,
-  buyer_gstin,
-  cgst,
-  sgst,
-  igst,
-  hsn_sac,
-  readable
+  "merchant_name": string or null,
+  "date": string (YYYY-MM-DD) or null,
+  "total_amount": number or string,
+  "currency": string (e.g. USD, INR, EUR, GBP),
+  "category": string,
+  "expense_type": string,
+  "has_alcohol": boolean,
+  "line_items": [
+    {
+      "description": string,
+      "amount": number or null,
+      "is_alcohol": boolean
+    }
+  ],
+  "payment_type": string or null,
+  "city": string or null,
+  "invoice_number": string or null,
+  "supplier_gstin": string or null,
+  "buyer_gstin": string or null,
+  "cgst": number or null,
+  "sgst": number or null,
+  "igst": number or null,
+  "hsn_sac": string or null,
+  "readable": boolean
 }
 
 Rules:
-- Use ISO date when possible (YYYY-MM-DD).
-- For GSTINs, extract full 15-character uppercase alphanumeric strings if present.
-- Use null if a field is not present.
+- Read all line items listed on the receipt with item name and amount.
+- "category" must be one of: "Meals", "Lodging", "Airfare", "Ground Transportation", "Alcohol", "Office Supplies", "Software", "Personal Entertainment", "Fuel", "Utilities", "Other".
+- If the receipt is for a bar tab, drinks, or exclusively/predominantly alcoholic beverages (e.g. beer, wine, gin, vodka, whiskey, cocktails, mules), set "category": "Alcohol" and "has_alcohol": true.
+- If any line item is an alcoholic beverage, set "is_alcohol": true on that line item and "has_alcohol": true.
+- Use ISO date format (YYYY-MM-DD) when possible.
+- For Indian GSTINs, extract full 15-character uppercase alphanumeric string.
+- If a field is not present, use null (or false for booleans, empty list [] for line_items).
 """
 
         # OCR for image or PDF
@@ -142,6 +155,35 @@ Rules:
             extracted.get("total_amount")
         )
 
+        # Parse line items and detect alcohol/prohibited spend
+        raw_items = extracted.get("line_items") or []
+        line_items: list[dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for it in raw_items:
+                if isinstance(it, dict):
+                    line_items.append({
+                        "description": str(it.get("description") or "").strip(),
+                        "amount": parse_amount_value(it.get("amount")),
+                        "is_alcohol": bool(it.get("is_alcohol", False)),
+                    })
+
+        alcohol_keywords = {
+            "gin", "vodka", "whiskey", "whisky", "tequila", "rum", "scotch", "bourbon",
+            "beer", "wine", "cocktail", "mule", "liquor", "alcohol", "cider", "martini",
+            "margarita", "champagne", "prosecco", "draught", "ipa", "ale", "lager", "zin",
+            "zinfandel", "brandy", "sake", "mezcal", "liqueur"
+        }
+        detected_alcohol = bool(extracted.get("has_alcohol"))
+        for item in line_items:
+            desc_words = re.findall(r"\b[a-zA-Z]+\b", item["description"].lower())
+            if any(w in alcohol_keywords for w in desc_words):
+                item["is_alcohol"] = True
+                detected_alcohol = True
+
+        raw_cat = (extracted.get("category") or extracted.get("expense_type") or "General").strip()
+        if detected_alcohol and raw_cat.lower() in {"meals", "food & beverage", "dining", "general", "other"}:
+            raw_cat = "Alcohol"
+
         # 3. India GST Compliance & ITC recovery analysis
         gst_inspection = inspect_gst_compliance(
             gst_data={
@@ -165,10 +207,14 @@ Rules:
         draft_exp = {
             "amount": normalized_amount,
             "currency": normalized_currency,
-            "category": extracted.get("category") or extracted.get("expense_type") or "General",
+            "category": raw_cat,
             "transaction_date": extracted.get("date"),
             "document_type": "tax_invoice" if gst_inspection.get("has_gst") else "payment_receipt",
             "receipt_missing": False,
+            "receipt_url": image_url,
+            "image_url": image_url,
+            "has_alcohol": detected_alcohol,
+            "line_items": line_items,
         }
         rule_result = evaluate_expense_rules(draft_exp, employee_context=emp_context)
 
@@ -194,12 +240,15 @@ Rules:
             signals=signals_applied,
             recommended_lane="auto" if risk_band == "Low" else "manager",
         )
+        explainability["has_alcohol"] = detected_alcohol
+        explainability["line_items"] = line_items
 
         # 6. Save Expense Record
+        all_violations = rule_result.hard_stops + rule_result.violations
         status = "Approved" if rule_result.is_compliant and not is_dup else "Flagged"
         reason = (
-            f"Policy violation: {rule_result.violations[0].message}"
-            if rule_result.violations
+            f"Policy violation: {all_violations[0].message}"
+            if all_violations
             else (f"Duplicate receipt ({dup_type})" if is_dup else "Within policy limits.")
         )
 
@@ -208,7 +257,7 @@ Rules:
             "employee_id": str(user.id),
             "employee_name": employee_name,
             "company_id": company_id,
-            "expense_type": extracted.get("expense_type") or extracted.get("category"),
+            "expense_type": raw_cat,
             "transaction_date": extracted.get("date"),
             "vendor_name": extracted.get("merchant_name"),
             "city": extracted.get("city"),
@@ -219,17 +268,19 @@ Rules:
             "date": extracted.get("date"),
             "amount": normalized_amount,
             "currency": normalized_currency,
-            "category": extracted.get("category"),
+            "category": raw_cat,
             "business_purpose": business_purpose,
             "status": status,
             "risk_level": risk_band,
             "risk_score": risk_score,
             "reason": reason,
-            "policy_snippet": rule_result.violations[0].source_clause if rule_result.violations else None,
+            "policy_snippet": all_violations[0].source_clause if all_violations else None,
             "gst": gst_inspection,
             "audit": explainability,
             "claim_id": claim_id or None,
             "image_url": image_url,
+            "has_alcohol": detected_alcohol,
+            "line_items": line_items,
             "created_at": datetime.utcnow().isoformat()
         }
 
@@ -374,11 +425,21 @@ async def add_expense(
 
 
 @router.get("/expenses")
-def list_expenses(claim_id: str = "", limit: int = 0, offset: int = 0, user=Depends(get_current_user)):
+def list_expenses(
+    claim_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+    principal: Principal = Depends(get_principal),
+):
     limit, offset = sanitize_paging(limit, offset)
-    q = db().table("expenses").select("*").eq("employee_id", str(user.id))
     if claim_id:
-        q = q.eq("claim_id", claim_id)
+        claim = load_claim_in_company(claim_id, principal.company_id)
+        if not principal.is_privileged and str(claim.get("employee_id") or "") != principal.id:
+            raise HTTPException(status_code=403, detail="You can only view expenses for your own claims.")
+        q = db().table("expenses").select("*").eq("claim_id", claim_id)
+    else:
+        q = db().table("expenses").select("*").eq("employee_id", principal.id)
+
     if limit > 0:
         q = q.range(offset, offset + limit - 1)
 
@@ -512,6 +573,15 @@ def delete_expense(expense_id: str, user=Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Expense not found")
 
     claim_id = existing.data.get("claim_id")
+    if claim_id:
+        c_res = db().table("claims").select("status").eq("id", claim_id).limit(1).execute()
+        claim_status = c_res.data[0].get("status") if c_res.data else "Draft"
+        if claim_status not in ("Draft", "Returned", ""):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot delete an expense attached to a submitted or approved claim.",
+            )
+
     db().table("expenses").delete().eq("id", expense_id).execute()
     if claim_id:
         sync_claim_status_totals(claim_id)
@@ -526,6 +596,15 @@ def detach_expense(expense_id: str, user=Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Expense not found")
 
     claim_id = existing.data.get("claim_id")
+    if claim_id:
+        c_res = db().table("claims").select("status").eq("id", claim_id).limit(1).execute()
+        claim_status = c_res.data[0].get("status") if c_res.data else "Draft"
+        if claim_status not in ("Draft", "Returned", ""):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot detach an expense from a submitted or approved claim.",
+            )
+
     res = db().table("expenses").update(
         {"claim_id": None}).eq("id", expense_id).execute()
     if claim_id:
@@ -681,9 +760,19 @@ def mileage_rate(unit: str = "km", principal: Principal = Depends(get_principal)
     """
     row = mileage.get_mileage_rate(principal.company_id, unit)
     if not row:
-        return {"available": False, "unit": unit,
-                "detail": "No mileage rate has been set for your company."}
-    return {"available": True, **row}
+        return {
+            "available": False,
+            "unit": unit,
+            "company_id": principal.company_id,
+            "can_configure": principal.can_edit_policy,
+            "detail": "No mileage rate has been set for your company.",
+        }
+    return {
+        "available": True,
+        "company_id": principal.company_id,
+        "can_configure": principal.can_edit_policy,
+        **row,
+    }
 
 
 @router.post("/expenses/{expense_id}/missing-receipt")
@@ -763,10 +852,22 @@ def get_expense_audit(
     if str(expense.get("company_id") or "default") != principal.company_id:
         raise HTTPException(404, "Expense not found")
 
-    # If audit JSON is stored, return directly
+    # If audit JSON is stored, return directly with flattened properties
     audit_data = expense.get("audit")
-    if audit_data:
-        return {"expense_id": expense_id, "audit": audit_data}
+    if audit_data and isinstance(audit_data, dict):
+        resp: dict[str, Any] = {"expense_id": expense_id, "audit": audit_data}
+        for k, v in audit_data.items():
+            if k not in resp:
+                resp[k] = v
+        # Ensure rule_results has detailed rule items
+        if "rule_results" not in resp and "rules_evaluated" in resp:
+            resp["rule_results"] = [
+                {"rule_id": r, "passed": True} if isinstance(r, str) else r
+                for r in (resp.get("rules_evaluated") or [])
+            ]
+        if "line_items" not in resp and expense.get("line_items"):
+            resp["line_items"] = expense.get("line_items")
+        return resp
 
     # Construct dynamic explainability if legacy row
     emp_context = {
@@ -784,7 +885,11 @@ def get_expense_audit(
         signals=signals,
         recommended_lane="auto" if band == "Low" else "manager",
     )
-    return {"expense_id": expense_id, "audit": record}
+    resp = {"expense_id": expense_id, "audit": record}
+    resp.update(record)
+    if expense.get("line_items"):
+        resp["line_items"] = expense.get("line_items")
+    return resp
 
 
 @router.post("/expenses/{expense_id}/decision")
@@ -813,7 +918,7 @@ def decide_expense_line(
         raise HTTPException(403, "Self-approval violation: You cannot decide your own expense line.")
 
     target_status = "Approved" if status in {"Approved", "approve"} else ("Rejected" if status in {"Rejected", "reject"} else "Flagged")
-    update_data = {"status": target_status}
+    update_data: dict[str, Any] = {"status": target_status}
     if approved_amount is not None:
         update_data["approved_amount"] = round(float(approved_amount), 2)
     if comment:

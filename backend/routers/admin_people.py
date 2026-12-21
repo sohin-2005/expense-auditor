@@ -11,7 +11,7 @@ import bcrypt
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Response, UploadFile
 
 import config
-from db import db, fetch_all_rows, get_pool, require_supabase
+from db import db, fetch_all_rows, get_pool
 from deps import invalidate_profile, Principal, load_profile, require_admin
 from domain.roster import generate_roster_template_xlsx, parse_roster_file
 
@@ -114,6 +114,20 @@ def user_detail(user_id: str, principal: Principal = Depends(require_admin)):
         + [str(e.get("created_at") or "") for e in expenses]
         + [""])
 
+    base_currency = config.BASE_CURRENCY
+    try:
+        comp_rows = (
+            db().table("companies")
+            .select("currency")
+            .eq("id", principal.company_id)
+            .limit(1)
+            .execute().data or []
+        )
+        if comp_rows and comp_rows[0].get("currency"):
+            base_currency = str(comp_rows[0]["currency"]).upper()
+    except Exception:
+        pass
+
     return {
         "user": {
             "id": user_id,
@@ -122,11 +136,10 @@ def user_detail(user_id: str, principal: Principal = Depends(require_admin)):
             "role": str(full.get("role") or "employee").strip().lower(),
             "company_id": full.get("company_id"),
             "company_name": full.get("company_name"),
+            "department": full.get("department"),
+            "employee_id_code": full.get("employee_id_code"),
             "phone": full.get("phone"),
             "job_title": full.get("job_title"),
-            # Whether they can recover their own account. An admin fielding
-            # "I'm locked out" needs to know before offering to help.
-            "has_security_question": bool(full.get("security_question")),
             "updated_at": full.get("updated_at"),
             "is_self": str(user_id) == principal.id,
         },
@@ -145,10 +158,10 @@ def user_detail(user_id: str, principal: Principal = Depends(require_admin)):
             "expenses_by_status": _tally(expenses),
             "reimbursement": _tally(claims, "reimbursement_status"),
         },
-        "recent_claims": sorted(claims, key=_when, reverse=True)[:10],
+        "recent_claims": sorted(claims, key=_when, reverse=True)[:25],
         "recent_expenses": sorted(
-            expenses, key=lambda e: str(e.get("created_at") or ""), reverse=True)[:10],
-        "base_currency": config.BASE_CURRENCY,
+            expenses, key=lambda e: str(e.get("created_at") or ""), reverse=True)[:25],
+        "base_currency": base_currency,
     }
 
 
@@ -399,6 +412,7 @@ def invite_employee(
         raise HTTPException(status_code=400, detail="Full name is required.")
 
     pool = get_pool()
+    provisioned_now = False
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -410,12 +424,41 @@ def invite_employee(
                 SET full_name = EXCLUDED.full_name,
                     role = EXCLUDED.role,
                     department = EXCLUDED.department,
+                    status = 'active',
                     employee_id_code = COALESCE(EXCLUDED.employee_id_code, public.company_roster.employee_id_code)
                 RETURNING id
                 """,
                 (principal.company_id, employee_id_code, clean_email, clean_name, clean_role, department),
             )
             row = cur.fetchone()
+
+            # If this user already signed in with Clerk without a company profile yet, link them right away
+            cur.execute("SELECT id FROM public.users WHERE lower(email) = %s", (clean_email,))
+            existing_user = cur.fetchone()
+            if existing_user:
+                uid = str(existing_user["id"])
+                cur.execute("SELECT company_id FROM public.profiles WHERE id = %s", (uid,))
+                existing_profile = cur.fetchone()
+                if not existing_profile:
+                    cur.execute("SELECT name FROM public.companies WHERE id = %s", (principal.company_id,))
+                    comp_row = cur.fetchone()
+                    comp_name = comp_row["name"] if comp_row else principal.company_id
+                    cur.execute(
+                        """
+                        INSERT INTO public.profiles (
+                            id, full_name, role, company_id, company_name, department, employee_id_code
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (uid, clean_name, clean_role, principal.company_id, comp_name, department, employee_id_code),
+                    )
+                    cur.execute(
+                        "UPDATE public.company_roster SET user_id = %s WHERE id = %s",
+                        (uid, row["id"]),
+                    )
+                    invalidate_profile(uid)
+                    provisioned_now = True
+
             conn.commit()
 
     return {
@@ -423,5 +466,28 @@ def invite_employee(
         "id": row["id"] if row else None,
         "email": clean_email,
         "role": clean_role,
-        "message": f"{clean_name} ({clean_email}) added to roster as {clean_role}. They are pre-approved to sign up.",
+        "provisioned_now": provisioned_now,
+        "message": (
+            f"{clean_name} ({clean_email}) added and linked to your company as {clean_role}."
+            if provisioned_now
+            else f"{clean_name} ({clean_email}) added to roster as {clean_role}. They are pre-approved when they sign up."
+        ),
     }
+
+
+@router.delete("/admin/roster/{roster_id}")
+def delete_roster_entry(roster_id: str, principal: Principal = Depends(require_admin)):
+    """Remove an invited/pending employee entry from the company roster."""
+    pool = get_pool()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM public.company_roster WHERE id = %s AND company_id = %s RETURNING email",
+                (roster_id, principal.company_id),
+            )
+            deleted = cur.fetchone()
+            conn.commit()
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Roster entry not found.")
+    return {"success": True, "email": deleted["email"]}

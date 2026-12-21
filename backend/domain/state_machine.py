@@ -49,12 +49,12 @@ ALL_CLAIM_STATES = {
 VALID_TRANSITIONS = {
     DRAFT: {PROCESSING},
     PROCESSING: {AUTO_APPROVED, PENDING_MANAGER, PENDING_FINANCE, APPROVED},
-    AUTO_APPROVED: {SCHEDULED, PENDING_FINANCE}, # PendingFinance if pulled in post-hoc sample
+    AUTO_APPROVED: {SCHEDULED, PENDING_FINANCE, REJECTED},
     PENDING_MANAGER: {PENDING_FINANCE, APPROVED, RETURNED, REJECTED},
     PENDING_FINANCE: {APPROVED, PARTIALLY_APPROVED, NEEDS_INFO, RETURNED, REJECTED},
     NEEDS_INFO: {PENDING_FINANCE, PENDING_MANAGER},
     RETURNED: {DRAFT},
-    APPROVED: {SCHEDULED},
+    APPROVED: {SCHEDULED, PENDING_FINANCE, REJECTED},
     PARTIALLY_APPROVED: {SCHEDULED},
     SCHEDULED: {PAID, PAYOUT_FAILED},
     PAYOUT_FAILED: {SCHEDULED, APPROVED},
@@ -211,6 +211,7 @@ def transition_claim(
         if not rows:
             raise HTTPException(404, "Claim not found")
         claim = rows[0]
+    assert claim is not None
     current_state = canonical_claim_state(claim.get("status") or DRAFT)
 
     if canonical_target not in VALID_TRANSITIONS.get(current_state, set()):
@@ -245,12 +246,13 @@ def transition_claim(
     elif canonical_target == PENDING_FINANCE:
         update_payload["current_lane"] = "finance"
 
+    claim_dict: Dict[str, Any] = dict(claim)
     try:
         upd = db().table("claims").update(update_payload).eq("id", claim_id).execute()
-        updated_claim = upd.data[0] if (upd and upd.data) else {**claim, **update_payload}
+        updated_claim = upd.data[0] if (upd and upd.data and isinstance(upd.data, list)) else {**claim_dict, **update_payload}
     except Exception as e:
         logger.warning(f"Could not update claim {claim_id} in db: {e}")
-        updated_claim = {**claim, **update_payload}
+        updated_claim = {**claim_dict, **update_payload}
 
     event_payload = payload or {}
     if comment:

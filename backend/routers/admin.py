@@ -27,7 +27,7 @@ def list_users(principal: Principal = Depends(require_admin)):
     def _page():
         return (
             db().table("profiles")
-            .select("id,full_name,role,company_id")
+            .select("id,full_name,role,company_id,department,employee_id_code,job_title")
             .eq("company_id", principal.company_id)
             .order("full_name")
         )
@@ -38,6 +38,34 @@ def list_users(principal: Principal = Depends(require_admin)):
         logger.exception("user list failed for company %s", principal.company_id)
         raise HTTPException(
             status_code=503, detail="Could not load users. Please try again shortly.")
+
+    emails_by_id = {}
+    try:
+        user_ids = [str(u.get("id")) for u in users if u.get("id")]
+        if user_ids:
+            email_rows = (
+                db().table("users")
+                .select("id,email")
+                .in_("id", user_ids)
+                .execute().data or []
+            )
+            emails_by_id = {str(r["id"]): r.get("email") for r in email_rows}
+    except Exception:
+        logger.debug("could not batch-load user emails", exc_info=True)
+
+    company_currency = config.BASE_CURRENCY
+    try:
+        comp_rows = (
+            db().table("companies")
+            .select("currency")
+            .eq("id", principal.company_id)
+            .limit(1)
+            .execute().data or []
+        )
+        if comp_rows and comp_rows[0].get("currency"):
+            company_currency = str(comp_rows[0]["currency"]).upper()
+    except Exception:
+        logger.debug("company currency lookup skipped", exc_info=True)
 
     # One aggregate query rather than a per-user round trip: this list is the
     # admin dashboard's landing view and used to be the obvious place to
@@ -52,7 +80,7 @@ def list_users(principal: Principal = Depends(require_admin)):
             )
         for row in fetch_all_rows(_expenses):
             eid = str(row.get("employee_id") or "")
-            slot = counts.setdefault(eid, {"expenses": 0, "flagged": 0, "spend": 0.0})
+            slot = counts.setdefault(eid, {"expenses": 0, "flagged": 0, "spend": 0.0, "claims": 0})
             slot["expenses"] += 1
             if row.get("status") in ("Flagged", "Rejected"):
                 slot["flagged"] += 1
@@ -61,17 +89,37 @@ def list_users(principal: Principal = Depends(require_admin)):
         # Activity is decoration on this screen; the roster is the point.
         logger.warning("could not load per-user activity", exc_info=True)
 
+    try:
+        def _claims():
+            return (
+                db().table("claims")
+                .select("employee_id")
+                .eq("company_id", principal.company_id)
+            )
+        for row in fetch_all_rows(_claims):
+            eid = str(row.get("employee_id") or "")
+            slot = counts.setdefault(eid, {"expenses": 0, "flagged": 0, "spend": 0.0, "claims": 0})
+            slot["claims"] += 1
+    except Exception:
+        logger.debug("could not load per-user claims count", exc_info=True)
+
     out = []
     for u in users:
-        stat = counts.get(str(u.get("id")), {})
+        uid = str(u.get("id"))
+        stat = counts.get(uid, {})
         out.append({
             "id": u.get("id"),
             "full_name": u.get("full_name"),
+            "email": emails_by_id.get(uid),
             "role": str(u.get("role") or "employee").strip().lower(),
+            "department": u.get("department"),
+            "employee_id_code": u.get("employee_id_code"),
+            "job_title": u.get("job_title"),
+            "claims": stat.get("claims", 0),
             "expenses": stat.get("expenses", 0),
             "flagged": stat.get("flagged", 0),
             "spend": round(stat.get("spend", 0.0), 2),
-            "is_self": str(u.get("id")) == principal.id,
+            "is_self": uid == principal.id,
         })
 
     by_role = {}
@@ -82,7 +130,7 @@ def list_users(principal: Principal = Depends(require_admin)):
         "users": out,
         "total": len(out),
         "by_role": by_role,
-        "base_currency": config.BASE_CURRENCY,
+        "base_currency": company_currency,
         "assignable_roles": list(ALL_ROLES),
     }
 
@@ -178,7 +226,7 @@ def system_status(principal: Principal = Depends(require_admin)):
 
     checks.append({
         "name": "Database",
-        "ok": db is not None and not any("Supabase" in e for e in config.BOOT_ERRORS),
+        "ok": db is not None and not any("Database" in e or "database" in e.lower() for e in config.BOOT_ERRORS),
         "detail": "Connected" if not config.BOOT_ERRORS else "; ".join(config.BOOT_ERRORS),
     })
 

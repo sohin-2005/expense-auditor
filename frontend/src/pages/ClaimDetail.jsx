@@ -3,12 +3,12 @@ import axios from "axios"
 import {
   FileText, ScanLine, ChartNoAxesColumn, CalendarDays, Receipt,
   Sparkles, AlertTriangle, CheckCircle2, ShieldAlert, ArrowRight,
-  Info, X, ChevronRight, Check
+  Info, X, ChevronRight, Check, Trash2
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, primaryBtnStyle, R, S, money } from "../theme/tokens"
-import { getClaimDisplayName, normalizeStatus } from "../lib/format"
-import { StatusBadge } from "../components/ui"
+import { canDeleteClaim, getClaimDisplayName, isClaimDraft, normalizeStatus } from "../lib/format"
+import { StatusBadge, Notice, ConfirmDialog } from "../components/ui"
 import AddExpenseModal from "../pages/AddExpenseModal"
 
 function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
@@ -23,6 +23,9 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
   // Smart Submit Pre-check (§4 Step 2)
   const [precheck, setPrecheck] = useState(null)
   const [checkingPrecheck, setCheckingPrecheck] = useState(false)
+  const [deletingClaim, setDeletingClaim] = useState(false)
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
+  const [actionError, setActionError] = useState("")
 
   // Explainability Record Drawer (§6.5)
   const [auditModalOpen, setAuditModalOpen] = useState(false)
@@ -40,7 +43,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       setExpenses(items)
 
       // Run precheck if in Draft mode and has expenses
-      if ((currentClaim.status === "Draft" || currentClaim.status === "Returned") && items.length > 0) {
+      if (isClaimDraft(currentClaim) && items.length > 0) {
         runPrecheck()
       }
     } catch (e) {
@@ -82,7 +85,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
         tab.document.title = "Receipt unavailable"
         tab.document.body.textContent = detail
       } else {
-        alert(detail)
+        setActionError(detail)
       }
     }
   }
@@ -98,9 +101,33 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
         headers: { Authorization: `Bearer ${token}` },
         timeout: API_TIMEOUT_MS,
       })
-      setAuditRecord(res.data)
+      const auditPayload = res.data?.audit || res.data || {}
+      setAuditRecord({
+        ...auditPayload,
+        ...res.data,
+        ...auditPayload,
+        risk_score: auditPayload.risk_score ?? exp.risk_score ?? 0,
+        risk_band: auditPayload.risk_band ?? exp.risk_level ?? "Low",
+        rules_evaluated: auditPayload.rule_results || auditPayload.rules_evaluated || [],
+        rule_results: auditPayload.rule_results || auditPayload.rules_evaluated || [],
+        signals: auditPayload.signals || [],
+        gst: auditPayload.gst || exp.gst,
+        line_items: auditPayload.line_items || exp.line_items || [],
+        has_alcohol: Boolean(auditPayload.has_alcohol ?? exp.has_alcohol),
+      })
     } catch (e) {
       console.error("Could not fetch audit record:", e)
+      setAuditRecord({
+        risk_score: exp.risk_score ?? 0,
+        risk_band: exp.risk_level ?? "Low",
+        policy_version: 1,
+        rules_evaluated: [],
+        rule_results: [],
+        signals: [],
+        gst: exp.gst,
+        line_items: exp.line_items || [],
+        has_alcohol: Boolean(exp.has_alcohol),
+      })
     }
     setLoadingAudit(false)
   }
@@ -136,6 +163,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
 
   const handleSubmitClaim = async () => {
     setSubmitting(true)
+    setActionError("")
     try {
       const token = await getToken()
       const res = await axios.post(`${API}/claims/${claim.id}/submit`, {}, {
@@ -145,15 +173,47 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       setPrecheck(null)
       loadExpenses()
     } catch (e) {
-      alert(e.response?.data?.detail || "Submission failed.")
+      setActionError(e.response?.data?.detail || "Submission failed.")
     }
     setSubmitting(false)
   }
 
-  const isDraft = currentClaim.status === "Draft" || currentClaim.status === "Returned"
+  const isDraft = isClaimDraft(currentClaim)
+  const deletable = canDeleteClaim(currentClaim)
+
+  const handleDeleteClaim = async () => {
+    setDeletingClaim(true)
+    setActionError("")
+    try {
+      const token = await getToken()
+      await axios.delete(`${API}/claims/${claim.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: API_TIMEOUT_MS,
+      })
+      setConfirmDeleteOpen(false)
+      setPage("claims")
+    } catch (e) {
+      setConfirmDeleteOpen(false)
+      setActionError(e.response?.data?.detail || "Could not delete this claim.")
+    }
+    setDeletingClaim(false)
+  }
 
   return (
     <div style={{ padding: isMobile ? "16px 14px" : "28px 32px", maxWidth: 1100, margin: "0 auto" }}>
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title={isDraft ? "Delete this draft claim?" : "Delete this applied claim?"}
+        message={
+          isDraft
+            ? "All attached expenses will return to your unfiled expenses so nothing is lost."
+            : "This claim will be permanently removed and any attached expenses will return to your unfiled expenses."
+        }
+        confirmLabel={isDraft ? "Delete Draft" : "Delete Claim"}
+        loading={deletingClaim}
+        onConfirm={handleDeleteClaim}
+        onCancel={() => setConfirmDeleteOpen(false)}
+      />
       {showAddExpense && (
         <AddExpenseModal
           claimId={claim.id}
@@ -232,13 +292,37 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
             </div>
           )}
 
+          {deletable && (
+            <button
+              onClick={() => setConfirmDeleteOpen(true)}
+              disabled={deletingClaim || submitting}
+              style={{
+                padding: "9px 14px",
+                background: "transparent",
+                color: THEME.red,
+                border: `1px solid ${THEME.border}`,
+                borderRadius: 8,
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+              title="Delete claim and detach all expenses back to unfiled"
+            >
+              <Trash2 size={14} />
+              {deletingClaim ? "Deleting…" : (isDraft ? "Delete Draft" : "Delete Claim")}
+            </button>
+          )}
+
           {isDraft && (
             <button
               onClick={handleSubmitClaim}
-              disabled={submitting || expenses.length === 0 || (precheck && !precheck.can_submit)}
+              disabled={submitting || deletingClaim || expenses.length === 0 || (precheck && !precheck.can_submit)}
               style={{
                 padding: "9px 18px",
-                ...primaryBtnStyle(submitting || expenses.length === 0 || (precheck && !precheck.can_submit)),
+                ...primaryBtnStyle(submitting || deletingClaim || expenses.length === 0 || (precheck && !precheck.can_submit)),
                 color: (expenses.length === 0 || (precheck && !precheck.can_submit)) ? THEME.textMuted : "#000",
                 border: "none", borderRadius: 8, fontSize: 13, fontWeight: 600,
                 cursor: (expenses.length === 0 || (precheck && !precheck.can_submit)) ? "not-allowed" : "pointer"
@@ -249,6 +333,8 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
           )}
         </div>
       </div>
+
+      {actionError && <Notice tone="bad">{actionError}</Notice>}
 
       {/* Smart Pre-Submit Audit Banner (§4 Step 2) */}
       {isDraft && precheck && (
@@ -431,69 +517,125 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
               <div style={{ padding: 24, textAlign: "center", color: THEME.textMuted }}>
                 No explainability record available for this expense yet.
               </div>
-            ) : (
-              <div>
-                {/* Risk Banner */}
-                <div style={{
-                  display: "flex", justifyContent: "space-between", alignItems: "center",
-                  background: auditRecord.risk_band === "Low" ? "#ecfdf5" : (auditRecord.risk_band === "Medium" ? "#fffbeb" : "#fef2f2"),
-                  border: `1px solid ${auditRecord.risk_band === "Low" ? "#a7f3d0" : (auditRecord.risk_band === "Medium" ? "#fde68a" : "#fecaca")}`,
-                  borderRadius: R.sm, padding: "12px 16px", marginBottom: 16
-                }}>
-                  <div>
-                    <div style={{ fontSize: 11, textTransform: "uppercase", fontWeight: 700, color: THEME.textSecond }}>
-                      Risk Score Breakdown
-                    </div>
-                    <div style={{ fontSize: 18, fontWeight: 700, color: THEME.textPrimary }}>
-                      {auditRecord.risk_score} / 100 ({auditRecord.risk_band} Risk)
-                    </div>
-                  </div>
-                  <div style={{ textAlign: "right" }}>
-                    <div style={{ fontSize: 11, color: THEME.textMuted }}>Policy Version</div>
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>v{auditRecord.policy_version || 1} (Compiled)</div>
-                  </div>
-                </div>
+            ) : (() => {
+                const record = auditRecord?.audit ? { ...auditRecord.audit, ...auditRecord } : (auditRecord || {})
+                const riskScore = record.risk_score ?? selectedAuditExp?.risk_score ?? 0
+                const riskBand = record.risk_band ?? selectedAuditExp?.risk_level ?? "Low"
+                const policyVersion = record.policy_version || 1
+                const rawRules = (record.rule_results?.length ? record.rule_results : record.rules_evaluated) || []
+                const rules = rawRules.map((r, i) => {
+                  if (typeof r === "string") return { rule_id: r, passed: true, message: "Passed policy validation." }
+                  return {
+                    rule_id: r.rule_id || r.rule_key || `Rule #${i + 1}`,
+                    passed: r.passed !== false,
+                    message: r.message || r.detail || r.reason || (r.passed !== false ? "Passed policy validation." : "Policy constraint exceeded."),
+                    clause: r.clause || r.source_clause,
+                  }
+                })
+                const lineItems = record.line_items || selectedAuditExp?.line_items || []
 
-                {/* Compiled Rules Evaluated */}
-                <div style={{ marginBottom: 16 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8 }}>
-                    Compiled Rules Evaluated ({auditRecord.rules_evaluated?.length || 0})
-                  </div>
-                  <div style={{ display: "grid", gap: 6 }}>
-                    {auditRecord.rules_evaluated?.map((rule, idx) => (
-                      <div key={idx} style={{
-                        background: rule.passed ? "#f8fafc" : "#fffbeb",
-                        border: `1px solid ${rule.passed ? THEME.border : "#fde68a"}`,
-                        borderRadius: R.sm, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center"
-                      }}>
-                        <div>
-                          <div style={{ fontSize: 12, fontWeight: 600, color: THEME.textPrimary }}>
-                            {rule.rule_key || rule.rule_id || `Rule #${idx + 1}`}
-                          </div>
-                          <div style={{ fontSize: 11, color: THEME.textSecond }}>
-                            {rule.detail || rule.reason || (rule.passed ? "Passed policy validation." : "Policy constraint exceeded.")}
-                          </div>
+                return (
+                  <div>
+                    {/* Risk Banner */}
+                    <div style={{
+                      display: "flex", justifyContent: "space-between", alignItems: "center",
+                      background: riskBand === "Low" ? "#ecfdf5" : (riskBand === "Medium" ? "#fffbeb" : "#fef2f2"),
+                      border: `1px solid ${riskBand === "Low" ? "#a7f3d0" : (riskBand === "Medium" ? "#fde68a" : "#fecaca")}`,
+                      borderRadius: R.sm, padding: "12px 16px", marginBottom: 16
+                    }}>
+                      <div>
+                        <div style={{ fontSize: 11, textTransform: "uppercase", fontWeight: 700, color: THEME.textSecond }}>
+                          Risk Score Breakdown
                         </div>
-                        <span style={{
-                          fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: R.pill,
-                          background: rule.passed ? "#ecfdf5" : "#fef2f2",
-                          color: rule.passed ? "#065f46" : "#991b1b"
-                        }}>
-                          {rule.passed ? "PASS" : "FLAG"}
-                        </span>
+                        <div style={{ fontSize: 18, fontWeight: 700, color: THEME.textPrimary }}>
+                          {riskScore} / 100 ({riskBand} Risk)
+                        </div>
                       </div>
-                    ))}
-                  </div>
-                </div>
+                      <div style={{ textAlign: "right" }}>
+                        <div style={{ fontSize: 11, color: THEME.textMuted }}>Policy Version</div>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>v{policyVersion} (Compiled)</div>
+                      </div>
+                    </div>
+
+                    {/* Extracted Line Items & Alcohol Analysis */}
+                    {lineItems.length > 0 && (
+                      <div style={{ marginBottom: 16 }}>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <span>Scanned Line Items ({lineItems.length})</span>
+                          {record.has_alcohol && (
+                            <span style={{ fontSize: 11, fontWeight: 700, color: "#b91c1c", background: "#fef2f2", padding: "2px 8px", borderRadius: R.pill, border: "1px solid #fecaca" }}>
+                              🍷 Alcohol Spend Detected
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ background: "#f8fafc", borderRadius: R.sm, border: `1px solid ${THEME.border}`, overflow: "hidden" }}>
+                          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                            <tbody>
+                              {lineItems.map((item, idx) => (
+                                <tr key={idx} style={{ borderBottom: idx < lineItems.length - 1 ? `1px solid ${THEME.border}` : "none" }}>
+                                  <td style={{ padding: "8px 12px", color: THEME.textPrimary, display: "flex", alignItems: "center", gap: 6 }}>
+                                    {item.is_alcohol && <span title="Alcoholic beverage">🍷</span>}
+                                    <span style={{ fontWeight: item.is_alcohol ? 600 : 400, color: item.is_alcohol ? "#b91c1c" : THEME.textPrimary }}>
+                                      {item.description || "Item"}
+                                    </span>
+                                  </td>
+                                  <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 600, color: THEME.textPrimary }}>
+                                    {item.amount != null ? `${selectedAuditExp?.currency || "USD"} ${item.amount}` : "—"}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Compiled Rules Evaluated */}
+                    <div style={{ marginBottom: 16 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8 }}>
+                        Compiled Rules Evaluated ({rules.length})
+                      </div>
+                      <div style={{ display: "grid", gap: 6 }}>
+                        {rules.map((rule, idx) => (
+                          <div key={idx} style={{
+                            background: rule.passed ? "#f8fafc" : "#fffbeb",
+                            border: `1px solid ${rule.passed ? THEME.border : "#fde68a"}`,
+                            borderRadius: R.sm, padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center"
+                          }}>
+                            <div>
+                              <div style={{ fontSize: 12, fontWeight: 600, color: THEME.textPrimary }}>
+                                {rule.rule_id}
+                              </div>
+                              <div style={{ fontSize: 11, color: THEME.textSecond, marginTop: 2 }}>
+                                {rule.message}
+                              </div>
+                              {rule.clause && rule.clause !== rule.message && (
+                                <div style={{ fontSize: 10, color: THEME.textMuted, marginTop: 2, fontStyle: "italic" }}>
+                                  {rule.clause}
+                                </div>
+                              )}
+                            </div>
+                            <span style={{
+                              fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: R.pill,
+                              background: rule.passed ? "#ecfdf5" : "#fef2f2",
+                              color: rule.passed ? "#065f46" : "#991b1b",
+                              marginLeft: 10, flexShrink: 0
+                            }}>
+                              {rule.passed ? "PASS" : "FLAG"}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
 
                 {/* Fraud & Anomaly Signals */}
-                {auditRecord.signals?.length > 0 && (
+                {record.signals?.length > 0 && (
                   <div style={{ marginBottom: 16 }}>
                     <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8 }}>
                       Fraud & Anomaly Signals
                     </div>
                     <div style={{ display: "grid", gap: 6 }}>
-                      {auditRecord.signals.map((sig, idx) => (
+                      {record.signals.map((sig, idx) => (
                         <div key={idx} style={{
                           fontSize: 12, padding: "8px 12px", background: "#f8fafc",
                           borderRadius: R.sm, border: `1px solid ${THEME.border}`,
@@ -510,7 +652,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
                 )}
 
                 {/* India GST & Tax Invoice Compliance */}
-                {auditRecord.gst && (
+                {record.gst && (
                   <div style={{
                     background: "#f0fdf4", border: "1px solid #bbf7d0",
                     borderRadius: R.sm, padding: "12px 14px"
@@ -519,13 +661,14 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
                       🇮🇳 India GST & Input Tax Credit (ITC)
                     </div>
                     <div style={{ fontSize: 12, color: "#15803d" }}>
-                      Supplier GSTIN: <strong>{auditRecord.gst.supplier_gstin || "—"}</strong> ·
-                      ITC Status: <strong>{auditRecord.gst.itc_eligible ? "Eligible for Tax Credit" : "Not eligible / Incomplete"}</strong>
+                      Supplier GSTIN: <strong>{record.gst?.supplier_gstin || "—"}</strong> ·
+                      ITC Status: <strong>{record.gst?.itc_eligible ? "Eligible for Tax Credit" : "Not eligible / Incomplete"}</strong>
                     </div>
                   </div>
                 )}
               </div>
-            )}
+            )
+          })()}
           </div>
         </div>
       )}

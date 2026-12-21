@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react"
 import {
   LayoutGrid, Bell, Compass, ClipboardList, Receipt, BarChart3,
-  BadgeCheck, ChartNoAxesColumn, ScrollText, LogOut, Users, Settings2,
+  BadgeCheck, ChartNoAxesColumn, ScrollText, LogOut, Users,
   PanelLeftClose, PanelLeftOpen, ScanLine, Car, UserCog, Coins,
 } from "lucide-react"
 import axios from "axios"
@@ -48,7 +48,6 @@ const GROUPS = [
     label: "Administration",
     items: [
       { id: "people", Icon: Users, label: "People", needs: "manage_users" },
-      { id: "system", Icon: Settings2, label: "System", needs: "view_system_config" },
     ],
   },
   {

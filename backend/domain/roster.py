@@ -62,9 +62,10 @@ def parse_roster_file(file_bytes: bytes, filename: str) -> List[Dict[str, Any]]:
         reader = csv.reader(text_stream)
         rows_data = [list(r) for r in reader if any(field.strip() for field in r)]
     else:
-        # Default to openpyxl for Excel files (.xlsx, .xlsm, etc.)
         wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-        sheet = wb.active
+        sheet: Any = wb.active
+        if sheet is None:
+            raise ValueError("The uploaded spreadsheet has no active sheet.")
         for row in sheet.iter_rows(values_only=True):
             if any(cell is not None and str(cell).strip() for cell in row):
                 rows_data.append(list(row))
@@ -152,7 +153,8 @@ def parse_roster_file(file_bytes: bytes, filename: str) -> List[Dict[str, Any]]:
 def generate_roster_template_xlsx() -> bytes:
     """Generate a styled Excel (.xlsx) template for bulk employee upload."""
     wb = openpyxl.Workbook()
-    ws = wb.active
+    ws: Any = wb.active
+    assert ws is not None
     ws.title = "Audixa Employee Roster"
 
     # Color tokens matching brand palette
