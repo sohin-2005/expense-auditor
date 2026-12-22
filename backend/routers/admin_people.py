@@ -6,6 +6,7 @@ keeping the two apart is what stops admin.py becoming the next main.py.
 """
 import logging
 import uuid
+from typing import Optional
 import bcrypt
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Response, UploadFile
@@ -19,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-APPROVER_ROLES = ("manager", "finance")
+APPROVER_ROLES = ("manager", "finance", "cfo")
 
 
 def _same_company_profile(user_id: str, principal: Principal) -> dict:
@@ -128,6 +129,17 @@ def user_detail(user_id: str, principal: Principal = Depends(require_admin)):
     except Exception:
         pass
 
+    manager_id = str(full["manager_id"]) if full.get("manager_id") else None
+    manager_name = None
+    if manager_id:
+        try:
+            mgr_rows = (db().table("profiles").select("full_name")
+                        .eq("id", manager_id).limit(1).execute().data or [])
+            if mgr_rows:
+                manager_name = mgr_rows[0].get("full_name")
+        except Exception:
+            pass
+
     return {
         "user": {
             "id": user_id,
@@ -140,6 +152,8 @@ def user_detail(user_id: str, principal: Principal = Depends(require_admin)):
             "employee_id_code": full.get("employee_id_code"),
             "phone": full.get("phone"),
             "job_title": full.get("job_title"),
+            "manager_id": manager_id,
+            "manager_name": manager_name,
             "updated_at": full.get("updated_at"),
             "is_self": str(user_id) == principal.id,
         },
@@ -163,6 +177,34 @@ def user_detail(user_id: str, principal: Principal = Depends(require_admin)):
             expenses, key=lambda e: str(e.get("created_at") or ""), reverse=True)[:25],
         "base_currency": base_currency,
     }
+
+
+@router.post("/admin/users/{user_id}/manager")
+def set_user_manager(
+    user_id: str,
+    manager_id: Optional[str] = Body(None, embed=True),
+    principal: Principal = Depends(require_admin),
+):
+    """Assign or clear an employee's reporting manager within the same company."""
+    _same_company_profile(user_id, principal)
+    clean_mgr = str(manager_id or "").strip() or None
+    if clean_mgr:
+        if clean_mgr == str(user_id):
+            raise HTTPException(status_code=400, detail="An employee cannot be their own reporting manager.")
+        mgr_profile = _same_company_profile(clean_mgr, principal)
+        mgr_role = str(mgr_profile.get("role") or "employee").strip().lower()
+        if mgr_role not in APPROVER_ROLES:
+            raise HTTPException(status_code=400, detail="Reporting approver must hold a Manager, Finance, or CFO role.")
+
+    try:
+        res = (db().table("profiles").update({"manager_id": clean_mgr})
+               .eq("id", str(user_id)).execute())
+    except Exception:
+        logger.exception("manager update failed for %s", user_id)
+        raise HTTPException(status_code=503, detail="Could not assign reporting manager.")
+
+    invalidate_profile(str(user_id))
+    return {"success": True, "user_id": user_id, "manager_id": clean_mgr, "profile": res.data[0] if res.data else None}
 
 
 @router.delete("/admin/users/{user_id}")
@@ -403,7 +445,7 @@ def invite_employee(
     clean_email = str(email or "").strip().lower()
     clean_name = str(full_name or "").strip()
     clean_role = str(role or "employee").strip().lower()
-    if clean_role not in ("employee", "manager", "finance", "admin"):
+    if clean_role not in ("employee", "manager", "finance", "cfo", "admin"):
         clean_role = "employee"
 
     if not clean_email or "@" not in clean_email:

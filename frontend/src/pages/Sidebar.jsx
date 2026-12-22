@@ -17,12 +17,11 @@ const STORAGE_KEY = "audixa.nav.collapsed"
 // the ones only they can see. `needs` names a capability from GET /me, so the
 // server decides visibility and the client never re-derives it from a role
 // string the way isFinance used to.
-const GROUPS = [
+const EMPLOYEE_GROUPS = [
   {
     label: "Work",
     items: [
       { id: "dashboard", Icon: LayoutGrid, label: "Dashboard" },
-      { id: "submitExpense", Icon: ScanLine, label: "Scan Receipt", needs: "submit_expenses" },
       { id: "claims", Icon: ClipboardList, label: "Expense Claims", needs: "submit_expenses" },
       { id: "mileage", Icon: Car, label: "Mileage", needs: "submit_expenses" },
       { id: "expenses", Icon: Receipt, label: "Unfiled Expenses", needs: "submit_expenses" },
@@ -37,17 +36,34 @@ const GROUPS = [
     ],
   },
   {
+    label: "Company",
+    items: [
+      { id: "policy", Icon: ScrollText, label: "Policy" },
+      { id: "profile", Icon: UserCog, label: "My Profile" },
+    ],
+  },
+]
+
+const OVERSIGHT_GROUPS = [
+  {
     label: "Oversight",
     items: [
+      { id: "dashboard", Icon: LayoutGrid, label: "Dashboard" },
       { id: "approvals", Icon: BadgeCheck, label: "Approvals", needs: "approve_claims" },
-      { id: "finance", Icon: ChartNoAxesColumn, label: "Finance Desk", needs: "view_company_analytics" },
-      { id: "settlement", Icon: Coins, label: "Payout Batches", needs: "approve_claims" },
+      { id: "finance", Icon: ChartNoAxesColumn, label: "Finance Desk", needs: "view_finance_desk" },
+      { id: "settlement", Icon: Coins, label: "Payout Batches", needs: "manage_payouts" },
+      { id: "people", Icon: Users, label: "People", needs: "manage_users" },
+      { id: "notifications", Icon: Bell, label: "Notifications" },
     ],
   },
   {
-    label: "Administration",
+    label: "Personal Claims",
     items: [
-      { id: "people", Icon: Users, label: "People", needs: "manage_users" },
+      { id: "claims", Icon: ClipboardList, label: "My Claims", needs: "submit_expenses" },
+      { id: "mileage", Icon: Car, label: "My Mileage", needs: "submit_expenses" },
+      { id: "expenses", Icon: Receipt, label: "Unfiled Expenses", needs: "submit_expenses" },
+      { id: "tripPlanner", Icon: Compass, label: "Trip Planner", needs: "submit_expenses" },
+      { id: "analytics", Icon: BarChart3, label: "Spend Analytics", needs: "submit_expenses" },
     ],
   },
   {
@@ -106,7 +122,10 @@ export default function Sidebar({
 
   const go = (id) => { setPage(id); onNavigate?.() }
 
-  const groups = GROUPS
+  const sourceGroups = (capabilities.approve_claims || capabilities.manage_users)
+    ? OVERSIGHT_GROUPS
+    : EMPLOYEE_GROUPS
+  const groups = sourceGroups
     .map(g => ({ ...g, items: g.items.filter(i => !i.needs || capabilities[i.needs]) }))
     .filter(g => g.items.length)
 

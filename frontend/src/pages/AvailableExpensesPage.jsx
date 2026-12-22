@@ -1,20 +1,22 @@
 import { useState, useEffect } from "react"
 import axios from "axios"
 import {
-  Receipt, Download, Trash2, RefreshCw, AlertTriangle, FileWarning, Car,
+  Receipt, Download, Trash2, RefreshCw, AlertTriangle, FileWarning, Car, ScanLine,
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import { normalizeStatus } from "../lib/format"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, StatusBadge, Notice, Input, ConfirmDialog,
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, StatusBadge, Input, ConfirmDialog,
 } from "../components/ui"
+import ScanReceiptModal from "./ScanReceiptModal"
 
 // Expenses that exist but belong to no claim. Nothing here is being
 // reimbursed — that is the whole message of the page, and the previous
 // version buried it under a plain list.
-export default function AvailableExpensesPage({ setPage, isMobile = false }) {
+export default function AvailableExpensesPage({ profile, setPage, setCurrent, isMobile = false }) {
   const [expenses, setExpenses] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
@@ -25,6 +27,7 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
   const [reasonFor, setReasonFor] = useState(null)
   const [reason, setReason] = useState("")
   const [saving, setSaving] = useState(false)
+  const [scanning, setScanning] = useState(false)
 
   const auth = async () => ({ Authorization: `Bearer ${await getToken()}` })
 
@@ -51,17 +54,17 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
         { headers: await auth(), timeout: API_TIMEOUT_MS })
       setExpenses(list => list.filter(e => e.id !== id))
       setConfirmExpense(null)
-      setFlash("Expense deleted.")
+      toast.success("Expense deleted")
     } catch (e) {
       setConfirmExpense(null)
-      setError(e.response?.data?.detail || "Could not delete that expense.")
+      toast.error(e.response?.data?.detail || "Could not delete that expense.")
     }
     setDeleting(null)
   }
 
   const declareMissing = async (id) => {
     if (reason.trim().length < 10) {
-      setError("Explain briefly what happened to the receipt — finance reviews these.")
+      toast.error("Explain briefly what happened to the receipt — finance reviews these.")
       return
     }
     setSaving(true); setError(""); setFlash("")
@@ -69,10 +72,10 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
       await axios.post(`${API}/expenses/${id}/missing-receipt`, { reason },
         { headers: await auth(), timeout: API_TIMEOUT_MS })
       setReasonFor(null); setReason("")
-      setFlash("Declaration recorded. This expense is flagged for manual review.")
+      toast.success("Declaration recorded")
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not record that declaration.")
+      toast.error(e.response?.data?.detail || "Could not record that declaration.")
     }
     setSaving(false)
   }
@@ -93,10 +96,6 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
     setExporting(false)
   }
 
-  const total = expenses.reduce((s, e) => s + Number(e.amount_base || 0), 0)
-  const noReceipt = expenses.filter(e => !e.receipt_url && !e.receipt_missing).length
-  const unconverted = expenses.filter(e => e.amount_base == null).length
-
   return (
     <div style={{ padding: isMobile ? `${S.lg}px ${S.md}px` : `${S.xl}px ${S.xl}px`,
                   maxWidth: 1120, margin: "0 auto" }}>
@@ -105,7 +104,10 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
         subtitle="Captured but not attached to any claim — so none of it is being reimbursed yet."
         actions={
           <>
-            <Button variant="primary" onClick={() => setPage?.("claims")}>
+            <Button variant="primary" onClick={() => setScanning(true)}>
+              <ScanLine size={14} strokeWidth={2} /> Scan receipt
+            </Button>
+            <Button onClick={() => setPage?.("claims")}>
               <Receipt size={14} strokeWidth={2} /> File into a claim
             </Button>
             <Button onClick={exportCsv} disabled={exporting}>
@@ -117,31 +119,6 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
           </>
         }
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
-
-      {unconverted > 0 && (
-        <Notice tone="warn">
-          <strong>{unconverted}</strong> of these have no exchange rate on file, so they
-          are excluded from the total below rather than counted at 1:1. Ask your finance
-          team to add a rate.
-        </Notice>
-      )}
-
-      <StatRow>
-        <Stat label="Unfiled expenses" value={loading ? "—" : expenses.length}
-              hint="Not on any claim"
-              tone={expenses.length ? THEME.blue : undefined} />
-        <Stat label="Value waiting" value={loading ? "—" : money(total)}
-              hint="Once filed and approved" />
-        <Stat label="Without a receipt" value={loading ? "—" : noReceipt}
-              hint="Attach one or declare it missing"
-              tone={noReceipt ? THEME.amber : undefined} />
-        <Stat label="Unconverted" value={loading ? "—" : unconverted}
-              hint="No FX rate on file"
-              tone={unconverted ? THEME.amber : undefined} />
-      </StatRow>
 
       <Card title="Expenses" pad={false}>
         {loading ? <EmptyState title="Loading…" />
@@ -252,6 +229,23 @@ export default function AvailableExpensesPage({ setPage, isMobile = false }) {
         onConfirm={remove}
         onCancel={() => setConfirmExpense(null)}
       />
+
+      {scanning && (
+        <ScanReceiptModal
+          profile={profile}
+          defaultTarget="unfiled"
+          onClose={() => setScanning(false)}
+          onComplete={({ claim }) => {
+            setScanning(false)
+            if (claim) {
+              setCurrent?.(claim)
+              setPage?.("claimDetail")
+            } else {
+              load()
+            }
+          }}
+        />
+      )}
     </div>
   )
 }

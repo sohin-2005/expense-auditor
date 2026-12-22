@@ -9,14 +9,14 @@ from deps import (
     Principal, get_current_user, get_principal, load_claim_in_company,
     load_own_claim, require_finance, require_submitter
 )
-from domain.money import CLAIM_SYNC_COLUMNS, claim_total_base
+from domain.money import CLAIM_SYNC_COLUMNS, claim_total_base, get_company_currency
 from domain.rules import evaluate_expense_rules
 from domain.risk import calculate_risk_score
 from domain.routing import route_claim_by_matrix
 from domain.state_machine import (
     transition_claim, DRAFT, PROCESSING, AUTO_APPROVED, PENDING_MANAGER,
-    PENDING_FINANCE, APPROVED, PARTIALLY_APPROVED, NEEDS_INFO, RETURNED,
-    REJECTED, SCHEDULED, PAID
+    PENDING_FINANCE, PENDING_CFO, APPROVED, PARTIALLY_APPROVED, NEEDS_INFO,
+    RETURNED, REJECTED, SCHEDULED, PAID
 )
 from domain.status import canonical_status
 from domain.util import sanitize_paging
@@ -25,6 +25,23 @@ from services.claims import enrich_claims_with_ai_summary
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _company_has_cfo(company_id: str) -> bool:
+    """True if at least one user in the company holds the CFO / Executive role."""
+    try:
+        rows = (
+            db().table("profiles")
+            .select("id")
+            .eq("company_id", str(company_id))
+            .eq("role", "cfo")
+            .limit(1)
+            .execute()
+            .data or []
+        )
+        return bool(rows)
+    except Exception:
+        return False
 
 
 # ───────────────── CLAIMS LIFECYCLE ─────────────────
@@ -44,6 +61,7 @@ def create_claim(
     """Create a new expense claim in Draft state."""
     company_id = principal.company_id
     user = principal.user
+    company_currency = get_company_currency(company_id)
     claim = {
         "id": str(uuid.uuid4()),
         "report_name": report_name,
@@ -55,6 +73,7 @@ def create_claim(
         "department": department or principal.profile.get("department"),
         "cost_center": cost_center or principal.profile.get("default_cost_center"),
         "project_code": project_code,
+        "currency": company_currency,
         "total_amount": 0,
         "status": DRAFT,
         "current_lane": "draft",
@@ -230,7 +249,23 @@ def precheck_claim(claim_id: str, principal: Principal = Depends(get_principal))
                 })
 
     effective_band = "Low" if max_risk < 25 and not has_hard_stops else ("Medium" if max_risk < 60 and not has_hard_stops else "High")
-    routing = route_claim_by_matrix(total_inr, effective_band, has_hard_stops=has_hard_stops)
+    has_cfo = _company_has_cfo(principal.company_id)
+    routing = route_claim_by_matrix(
+        total_inr,
+        effective_band,
+        has_hard_stops=has_hard_stops,
+        submitter_role=principal.role,
+        has_cfo_in_company=has_cfo,
+    )
+
+    if principal.role == "finance" and not has_cfo:
+        warnings.append({
+            "expense_id": None,
+            "category": "Governance",
+            "severity": "medium",
+            "title": "Executive Approval",
+            "message": "Finance team claims route to CFO / Executive approval. Ask your Admin to appoint a CFO in People if none is assigned yet.",
+        })
 
     return {
         "claim_total_inr": round(total_inr, 2),
@@ -238,6 +273,7 @@ def precheck_claim(claim_id: str, principal: Principal = Depends(get_principal))
         "risk_band": effective_band,
         "predicted_lane": routing["lane"],
         "is_auto_approvable": routing["is_auto_approved"],
+        "has_cfo": has_cfo,
         "warnings": warnings,
         "fix_its": fix_its,
         "can_submit": len(items) > 0 and not has_hard_stops,
@@ -295,7 +331,14 @@ def submit_claim(claim_id: str, principal: Principal = Depends(get_principal)):
 
     # 3. Route Claim via Approval Matrix
     effective_band = "Low" if max_risk < 25 and not has_hard_stops else ("Medium" if max_risk < 60 and not has_hard_stops else "High")
-    routing = route_claim_by_matrix(total_inr, effective_band, has_hard_stops=has_hard_stops)
+    has_cfo = _company_has_cfo(principal.company_id)
+    routing = route_claim_by_matrix(
+        total_inr,
+        effective_band,
+        has_hard_stops=has_hard_stops,
+        submitter_role=principal.role,
+        has_cfo_in_company=has_cfo,
+    )
 
     target_state = routing["target_state"]
 
@@ -415,7 +458,13 @@ def respond_info(
     if not response.strip():
         raise HTTPException(400, "Please provide your response.")
 
-    target = PENDING_FINANCE if claim.get("current_lane") == "finance" else PENDING_MANAGER
+    lane_key = str(claim.get("current_lane") or "").strip().lower()
+    if lane_key == "cfo":
+        target = PENDING_CFO
+    elif lane_key == "finance":
+        target = PENDING_FINANCE
+    else:
+        target = PENDING_MANAGER
     updated = transition_claim(
         claim_id=claim_id,
         to_state=target,
@@ -433,37 +482,65 @@ def approvals(
     lane: Optional[str] = Query(None),
     principal: Principal = Depends(require_finance)
 ):
-    """Approval queue with AI briefs and multi-lane filtering (Manager, Finance, Sampled)."""
+    """Approval queue with AI briefs and multi-lane filtering (Manager, Finance, CFO, Sampled)."""
     q = db().table("claims").select("*").eq("company_id", principal.company_id)
 
     if lane == "manager":
-        q = q.eq("status", PENDING_MANAGER)
+        q = q.in_("status", [PENDING_MANAGER, "Pending Approval"])
     elif lane == "finance":
         q = q.eq("status", PENDING_FINANCE)
+    elif lane == "cfo":
+        q = q.eq("status", PENDING_CFO)
     elif lane == "sampled":
         q = q.eq("status", AUTO_APPROVED).eq("is_sampled", True)
     else:
-        # Default: all actionable claims
-        q = q.in_("status", [PENDING_MANAGER, PENDING_FINANCE, "Pending Approval", AUTO_APPROVED])
+        if principal.role == "cfo":
+            statuses = [PENDING_CFO]
+        elif principal.role == "finance":
+            statuses = [PENDING_MANAGER, "Pending Approval", PENDING_FINANCE, AUTO_APPROVED]
+        else:
+            statuses = [PENDING_MANAGER, "Pending Approval"]
+        q = q.in_("status", statuses)
 
     res = q.order("submitted_at", desc=False).execute()
-    items = res.data or []
+    items = [c for c in (res.data or []) if str(c.get("employee_id") or "") != principal.id]
+
+    scoped_to_reports = False
+    roles_by_id: Dict[str, str] = {}
+    try:
+        prof_rows = (
+            db().table("profiles")
+            .select("id,role,manager_id")
+            .eq("company_id", principal.company_id)
+            .execute()
+            .data or []
+        )
+        roles_by_id = {str(r["id"]): str(r.get("role") or "employee").strip().lower() for r in prof_rows if r.get("id")}
+        if principal.role == "manager":
+            direct_ids = {str(r["id"]) for r in prof_rows if r.get("id") and str(r.get("manager_id") or "") == principal.id}
+            if direct_ids:
+                scoped_to_reports = True
+                items = [c for c in items if str(c.get("employee_id") or "") in direct_ids]
+    except Exception:
+        logger.debug("approvals profile metadata lookup skipped", exc_info=True)
+
+    base_currency = get_company_currency(principal.company_id)
 
     # Generate Approver Briefs (§4 Step 4)
     approvals_list = []
     for c in enrich_claims_with_ai_summary(items):
         total = float(c.get("total_amount") or 0.0)
         risk = int(c.get("risk_score") or 0)
-        status = c.get("status")
 
         suggested = "Approve" if risk < 30 else ("Review Exceptions" if risk < 60 else "Reject / Request Info")
-        brief = f"₹{total:,.2f} · Risk: {c.get('risk_band', 'Low')} ({risk}/100). Suggested: {suggested}."
+        brief = f"{base_currency} {total:,.2f} · Risk: {c.get('risk_band', 'Low')} ({risk}/100). Suggested: {suggested}."
 
         c["ai_approver_brief"] = brief
         c["suggested_action"] = suggested
+        c["submitter_role"] = roles_by_id.get(str(c.get("employee_id") or ""), "employee")
         approvals_list.append(c)
 
-    return {"approvals": approvals_list}
+    return {"approvals": approvals_list, "scoped_to_reports": scoped_to_reports, "base_currency": base_currency}
 
 
 # ── BACKWARD COMPATIBLE OVERRIDE ALIAS ──────────────────────────────

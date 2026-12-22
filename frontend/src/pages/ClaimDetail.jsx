@@ -7,8 +7,9 @@ import {
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, primaryBtnStyle, R, S, money } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import { canDeleteClaim, getClaimDisplayName, isClaimDraft, normalizeStatus } from "../lib/format"
-import { StatusBadge, Notice, ConfirmDialog } from "../components/ui"
+import { StatusBadge, ConfirmDialog } from "../components/ui"
 import AddExpenseModal from "../pages/AddExpenseModal"
 
 function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
@@ -85,7 +86,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
         tab.document.title = "Receipt unavailable"
         tab.document.body.textContent = detail
       } else {
-        setActionError(detail)
+        toast.error(detail)
       }
     }
   }
@@ -132,7 +133,8 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
     setLoadingAudit(false)
   }
 
-  const total = expenses.reduce((s, e) => s + parseFloat(e.amount || 0), 0)
+  const claimCurrency = profile?.company_currency || currentClaim.currency || ""
+  const total = expenses.reduce((s, e) => s + parseFloat((e.base_currency === claimCurrency ? e.amount_base : null) ?? e.amount ?? 0), 0)
   const pick = (...vals) => vals.find(v => v !== undefined && v !== null && String(v).trim() !== "")
 
   const normalizedExpenses = expenses.map(exp => {
@@ -158,6 +160,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
   const handleAddExpense = (exp) => {
     setExpenses(p => [...p, exp])
     setShowAddExpense(false)
+    toast.success("Expense added to claim")
     runPrecheck()
   }
 
@@ -171,9 +174,10 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       })
       setCurrentClaim(res.data.claim)
       setPrecheck(null)
+      toast.success("Claim submitted")
       loadExpenses()
     } catch (e) {
-      setActionError(e.response?.data?.detail || "Submission failed.")
+      toast.error(e.response?.data?.detail || "Submission failed.")
     }
     setSubmitting(false)
   }
@@ -191,10 +195,11 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
         timeout: API_TIMEOUT_MS,
       })
       setConfirmDeleteOpen(false)
+      toast.success(isDraft ? "Draft deleted" : "Claim deleted")
       setPage("claims")
     } catch (e) {
       setConfirmDeleteOpen(false)
-      setActionError(e.response?.data?.detail || "Could not delete this claim.")
+      toast.error(e.response?.data?.detail || "Could not delete this claim.")
     }
     setDeletingClaim(false)
   }
@@ -334,7 +339,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
         </div>
       </div>
 
-      {actionError && <Notice tone="bad">{actionError}</Notice>}
+
 
       {/* Smart Pre-Submit Audit Banner (§4 Step 2) */}
       {isDraft && precheck && (
@@ -351,22 +356,31 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
                 <AlertTriangle size={18} color={precheck.can_submit ? "#92400e" : "#991b1b"} />
               )}
               <span style={{ fontSize: 13, fontWeight: 700, color: precheck.is_auto_approvable ? "#065f46" : (precheck.can_submit ? "#92400e" : "#991b1b") }}>
-                Pre-Submit Check: {precheck.is_auto_approvable ? "Fast Lane · Touchless Auto-Approval Predicted" : `Routed to ${precheck.predicted_lane.toUpperCase()} Review`}
+                Pre-Submit Check: {precheck.can_submit === false
+                  ? "Submission Blocked — Policy Violation"
+                  : precheck.is_auto_approvable
+                    ? "Fast Lane · Touchless Auto-Approval Predicted"
+                    : `Predicted Route: ${String(precheck.predicted_lane || "manager").toUpperCase()} Review`}
               </span>
             </div>
             <span style={{ fontSize: 12, fontWeight: 600, color: THEME.textSecond }}>
-              Total: ₹{precheck.total_inr?.toLocaleString()} · Risk: {precheck.risk_band} ({precheck.max_risk_score}/100)
+              Total: {claimCurrency ? `${claimCurrency} ` : ""}{Number(precheck.claim_total_inr ?? precheck.total_inr ?? total).toLocaleString()} · Risk: {precheck.risk_band} ({precheck.risk_score ?? precheck.max_risk_score ?? 0}/100)
             </span>
           </div>
 
           {precheck.warnings?.length > 0 && (
             <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
-              {precheck.warnings.map((w, idx) => (
-                <div key={idx} style={{ fontSize: 12, color: "#78350f", display: "flex", alignItems: "center", gap: 6 }}>
-                  <span>⚠️</span>
-                  <span>{w}</span>
-                </div>
-              ))}
+              {precheck.warnings.map((w, idx) => {
+                const text = typeof w === "string"
+                  ? w
+                  : `${w?.title ? `${w.title}: ` : ""}${w?.message || w?.category || ""}`
+                return (
+                  <div key={idx} style={{ fontSize: 12, color: "#78350f", display: "flex", alignItems: "center", gap: 6 }}>
+                    <span>⚠️</span>
+                    <span>{text}</span>
+                  </div>
+                )
+              })}
             </div>
           )}
 
@@ -375,14 +389,17 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
               <span style={{ fontSize: 11, fontWeight: 700, color: THEME.textPrimary, textTransform: "uppercase" }}>
                 Suggested Fixes:
               </span>
-              {precheck.fix_its.map((fix, idx) => (
-                <span key={idx} style={{
-                  fontSize: 11, fontWeight: 600, padding: "3px 8px", borderRadius: R.pill,
-                  background: THEME.surface, border: `1px solid ${THEME.border}`, color: THEME.textPrimary
-                }}>
-                  💡 {fix}
-                </span>
-              ))}
+              {precheck.fix_its.map((fix, idx) => {
+                const label = typeof fix === "string" ? fix : (fix?.label || fix?.action || "")
+                return (
+                  <span key={idx} style={{
+                    fontSize: 11, fontWeight: 600, padding: "3px 8px", borderRadius: R.pill,
+                    background: THEME.surface, border: `1px solid ${THEME.border}`, color: THEME.textPrimary
+                  }}>
+                    💡 {label}
+                  </span>
+                )
+              })}
             </div>
           )}
         </div>
@@ -391,7 +408,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       {/* Summary boxes */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 24 }}>
         {[
-          { label: "Total Amount", value: `${currentClaim.currency || "USD"} ${total.toFixed(2)}`, Icon: ChartNoAxesColumn },
+          { label: "Total Amount", value: `${claimCurrency ? claimCurrency + " " : ""}${total.toFixed(2)}`, Icon: ChartNoAxesColumn },
           { label: "Expenses", value: `${expenses.length} item${expenses.length !== 1 ? "s" : ""}`, Icon: Receipt },
           { label: "Status", value: currentClaim.status || "Draft", Icon: CalendarDays },
         ].map(s => (
@@ -409,7 +426,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       <div style={{ background: "linear-gradient(135deg, #ffffff 0%, #f6f7f9 100%)", borderRadius: 12, boxShadow: "0 1px 3px rgba(17,24,39,0.06)", border: `1px solid ${THEME.border}`, overflow: "hidden" }}>
         <div style={{ padding: "14px 20px", borderBottom: `1px solid ${THEME.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div style={{ fontSize: 14, fontWeight: 700, color: THEME.textPrimary }}>Expense Items</div>
-          <div style={{ fontSize: 13, fontWeight: 600, color: THEME.blue }}>{currentClaim.currency || "USD"} {total.toFixed(2)} total</div>
+          <div style={{ fontSize: 13, fontWeight: 600, color: THEME.blue }}>{claimCurrency ? `${claimCurrency} ` : ""}{total.toFixed(2)} total</div>
         </div>
 
         {loading ? (
@@ -444,7 +461,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
                   <td style={{ padding: "12px 14px", fontSize: 13, color: THEME.textPrimary }}>{exp.displayVendor}</td>
                   <td style={{ padding: "12px 14px", fontSize: 13, color: THEME.textSecond }}>{exp.displayCity}</td>
                   <td style={{ padding: "12px 14px", fontSize: 13, fontWeight: 600 }}>
-                    {exp.currency || currentClaim.currency || "USD"} {exp.displayAmount}
+                    {exp.currency || claimCurrency} {exp.displayAmount}
                   </td>
                   <td style={{ padding: "12px 14px" }}>
                     <StatusBadge status={exp.normalizedStatus} />
@@ -580,7 +597,7 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
                                     </span>
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 600, color: THEME.textPrimary }}>
-                                    {item.amount != null ? `${selectedAuditExp?.currency || "USD"} ${item.amount}` : "—"}
+                                    {item.amount != null ? `${selectedAuditExp?.currency || claimCurrency} ${item.amount}` : "—"}
                                   </td>
                                 </tr>
                               ))}

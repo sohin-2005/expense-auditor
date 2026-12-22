@@ -3,6 +3,7 @@ import axios from "axios"
 import { Receipt } from "lucide-react"
 import { API, getToken } from "../lib/api"
 import { Input, StatusBadge } from "../components/ui"
+import { toast } from "../lib/toast"
 
 function SubmitExpensePage({ profile, setPage, setCurrent }) {
   const [file, setFile] = useState(null)
@@ -61,6 +62,7 @@ function SubmitExpensePage({ profile, setPage, setCurrent }) {
       })
       setResult(res.data.data)
       setTargetClaim(createdClaim)
+      toast.success("Claim created from receipt")
     } catch (e) {
       setError(e.response?.data?.detail || e.message)
     }
@@ -145,7 +147,7 @@ function SubmitExpensePage({ profile, setPage, setCurrent }) {
                   {[
                     ["Merchant", result.merchant_name || "—"],
                     ["Date", result.date || "—"],
-                    ["Amount", `${result.currency || "USD"} ${result.amount || "0"}`],
+                    ["Amount", `${result.currency || profile?.company_currency || ""} ${result.amount || "0"}`.trim()],
                     ["Category", result.category || "—"],
                     ["Purpose", result.business_purpose || purpose || "—"],
                   ].map(([k, v]) => (

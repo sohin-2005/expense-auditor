@@ -1,6 +1,7 @@
-import { forwardRef, useEffect } from "react"
-import { AlertTriangle } from "lucide-react"
+import { forwardRef, useEffect, useState } from "react"
+import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react"
 import { STATUS_STYLES, normalizeStatus } from "../lib/format"
+import { subscribeToasts, dismissToast } from "../lib/toast"
 import { THEME, S, R, T, SHADOW, roleStyle, primaryBtnStyle } from "../theme/tokens"
 
 // Shared presentational primitives. StatusBadge is the only place a
@@ -310,6 +311,82 @@ export const ConfirmDialog = ({
           </Button>
         </div>
       </div>
+    </div>
+  )
+}
+
+export const ToastHost = () => {
+  const [items, setItems] = useState([])
+
+  useEffect(() => subscribeToasts(setItems), [])
+
+  if (!items.length) return null
+
+  const iconFor = (tone) => {
+    if (tone === "error") return <AlertTriangle size={16} strokeWidth={2.1} color="#fca5a5" style={{ flexShrink: 0 }} />
+    if (tone === "info") return <Info size={16} strokeWidth={2.1} color="#93c5fd" style={{ flexShrink: 0 }} />
+    return <CheckCircle2 size={16} strokeWidth={2.1} color={THEME.accentBright} style={{ flexShrink: 0 }} />
+  }
+
+  return (
+    <div
+      aria-live="polite"
+      style={{
+        position: "fixed",
+        bottom: 24,
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: 1300,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 8,
+        pointerEvents: "none",
+        width: "min(440px, calc(100vw - 32px))",
+      }}
+    >
+      {items.map((item) => (
+        <div
+          key={item.id}
+          role="status"
+          style={{
+            pointerEvents: "auto",
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            padding: "11px 14px 11px 16px",
+            borderRadius: R.pill,
+            background: item.tone === "error" ? "#450a0a" : THEME.creole,
+            color: "#ffffff",
+            boxShadow: SHADOW.overlay,
+            border: `1px solid ${item.tone === "error" ? "rgba(248,113,113,0.35)" : "rgba(198,227,133,0.28)"}`,
+            fontSize: 13,
+            fontWeight: 600,
+            maxWidth: "100%",
+            animation: "audixaToastUp 0.22s cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+        >
+          {iconFor(item.tone)}
+          <span style={{ lineHeight: 1.35 }}>{item.message}</span>
+          <button
+            type="button"
+            onClick={() => dismissToast(item.id)}
+            aria-label="Dismiss notification"
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "rgba(255,255,255,0.65)",
+              cursor: "pointer",
+              padding: 2,
+              marginLeft: 4,
+              display: "inline-flex",
+              alignItems: "center",
+            }}
+          >
+            <X size={14} strokeWidth={2.2} />
+          </button>
+        </div>
+      ))}
     </div>
   )
 }

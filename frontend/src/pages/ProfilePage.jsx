@@ -4,7 +4,8 @@ import axios from "axios"
 import { Camera, KeyRound, ShieldQuestion, Save, Building2 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, roleStyle } from "../theme/tokens"
-import { Card, PageHeader, Button, Input, Select, Notice, RoleBadge } from "../components/ui"
+import { toast } from "../lib/toast"
+import { Card, PageHeader, Button, Input, Select, RoleBadge } from "../components/ui"
 
 export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
   const [profile, setProfile] = useState(null)
@@ -12,7 +13,10 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
   const [error, setError] = useState("")
   const [flash, setFlash] = useState("")
 
-  const [form, setForm] = useState({ full_name: "", phone: "", job_title: "", company_name: "" })
+  const [form, setForm] = useState({
+    full_name: "", phone: "", job_title: "", company_name: "",
+    bank_account_holder: "", bank_account_number: "", bank_ifsc: "", upi_id: "",
+  })
   const [saving, setSaving] = useState(false)
   const fileRef = useRef(null)
   const [uploading, setUploading] = useState(false)
@@ -27,8 +31,16 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
       const headers = await auth()
       const { data } = await axios.get(`${API}/profile`, { headers, timeout: API_TIMEOUT_MS })
       setProfile(data)
-      setForm({ full_name: data.full_name || "", phone: data.phone || "",
-                job_title: data.job_title || "", company_name: data.company_name || "" })
+      setForm({
+        full_name: data.full_name || "",
+        phone: data.phone || "",
+        job_title: data.job_title || "",
+        company_name: data.company_name || "",
+        bank_account_holder: data.bank_account_holder || "",
+        bank_account_number: data.bank_account_number || "",
+        bank_ifsc: data.bank_ifsc || "",
+        upi_id: data.upi_id || "",
+      })
     } catch (e) {
       setError("Could not load your profile.")
     }
@@ -48,9 +60,9 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
       // Keep the shell's copy in step so the sidebar name updates without a
       // reload. Role is not passed along — that comes from /me.
       onProfileUpdate?.(r.data.profile)
-      setFlash("Your details were saved.")
+      toast.success("Profile updated")
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not save your details.")
+      toast.error(e.response?.data?.detail || "Could not save your details.")
     }
     setSaving(false)
   }
@@ -64,9 +76,9 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
       const r = await axios.post(`${API}/profile/avatar`, body,
         { headers: await auth(), timeout: API_TIMEOUT_MS })
       setProfile(p => ({ ...p, avatar_url: r.data.avatar_url }))
-      setFlash("Photo updated.")
+      toast.success("Photo updated")
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not upload that image.")
+      toast.error(e.response?.data?.detail || "Could not upload that image.")
     }
     setUploading(false)
   }
@@ -81,9 +93,6 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
         title="My Profile"
         subtitle="Your details, your photo, and the credentials that get you back in if you are locked out."
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
 
       {loading ? (
         <Card><div style={{ ...T.body, color: THEME.textMuted }}>Loading your profile…</div></Card>
@@ -158,6 +167,29 @@ export default function ProfilePage({ onProfileUpdate, isMobile = false }) {
 
             <Button variant="primary" onClick={saveDetails} disabled={saving}>
               <Save size={14} strokeWidth={2} /> {saving ? "Saving…" : "Save details"}
+            </Button>
+          </Card>
+
+          {/* ── payout details ── */}
+          <Card title="Reimbursement Payout Details" style={{ marginBottom: S.lg }}>
+            <div style={{ ...T.small, color: THEME.textSecond, marginBottom: S.md }}>
+              Used by your finance team when releasing NEFT / UPI reimbursement batches.
+            </div>
+            <div style={{ display: "grid", gap: S.md,
+                          gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr" }}>
+              <Input label="Account Holder Name" value={form.bank_account_holder}
+                     placeholder={profile?.full_name || "As per bank records"}
+                     style={field} onChange={e => set("bank_account_holder", e.target.value)} />
+              <Input label="UPI ID" value={form.upi_id} placeholder="name@okhdfcbank"
+                     style={field} onChange={e => set("upi_id", e.target.value)} />
+              <Input label="Bank Account Number" value={form.bank_account_number}
+                     placeholder="Digits only" style={field}
+                     onChange={e => set("bank_account_number", e.target.value)} />
+              <Input label="IFSC / Routing Code" value={form.bank_ifsc} placeholder="HDFC0000060"
+                     style={field} onChange={e => set("bank_ifsc", e.target.value.toUpperCase())} />
+            </div>
+            <Button variant="primary" onClick={saveDetails} disabled={saving} style={{ marginTop: S.xs }}>
+              <Save size={14} strokeWidth={2} /> {saving ? "Saving…" : "Save payout details"}
             </Button>
           </Card>
 

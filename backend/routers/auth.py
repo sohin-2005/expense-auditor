@@ -182,9 +182,11 @@ async def _provision_company_records(
     now_dt = datetime.utcnow()
 
     pol = policies or {}
+    clean_currency = str(currency or "INR").strip().upper() or "INR"
+    default_km_rates = {"INR": 12.0, "USD": 0.42, "EUR": 0.45, "GBP": 0.45, "CAD": 0.55, "AUD": 0.60}
     auto_approval_limit = float(pol.get("auto_approval_limit") or 2000)
     receipt_mandatory_limit = float(pol.get("receipt_mandatory_limit") or 500)
-    mileage_rate_inr = float(pol.get("mileage_rate_inr") or 12)
+    mileage_rate_inr = float(pol.get("mileage_rate_inr") or default_km_rates.get(clean_currency, 12.0))
     submission_window_days = int(pol.get("submission_window_days") or 30)
     categories = pol.get("categories") or [
         "Travel", "Lodging", "Meals", "Software", "Equipment", "Office Supplies"
@@ -304,15 +306,15 @@ async def _provision_company_records(
                     ),
                 )
 
-                # 6b. Initial mileage rates in public.mileage_rates
+                # 6b. Initial mileage rates in public.mileage_rates (effective 2020-01-01 so backdated journeys resolve)
                 cur.execute(
                     """
                     INSERT INTO public.mileage_rates (company_id, unit, rate, currency, effective_from)
-                    VALUES (%s, 'km', %s, %s, CURRENT_DATE),
-                           (%s, 'mi', %s, %s, CURRENT_DATE)
+                    VALUES (%s, 'km', %s, %s, DATE '2020-01-01'),
+                           (%s, 'mi', %s, %s, DATE '2020-01-01')
                     ON CONFLICT (company_id, unit, effective_from) DO UPDATE SET rate = EXCLUDED.rate
                     """,
-                    (code, mileage_rate_inr, currency or "INR", code, round(mileage_rate_inr * 1.60934, 2), currency or "INR"),
+                    (code, mileage_rate_inr, clean_currency, code, round(mileage_rate_inr * 1.60934, 2), clean_currency),
                 )
 
                 # 7. Approval Matrix Rules for this company
@@ -1215,10 +1217,15 @@ def get_me(user: AuthUser = Depends(get_current_user)):
         }
 
     principal = Principal(user, profile)
+    from domain.money import get_company_currency
+    enriched_profile = {
+        **principal.profile,
+        "company_currency": get_company_currency(principal.company_id),
+    }
     return {
         "needs_onboarding": False,
         "user": {"id": principal.id, "email": principal.user.email, "full_name": profile.get("full_name")},
-        "profile": principal.profile,
+        "profile": enriched_profile,
         "capabilities": principal.capabilities(),
     }
 

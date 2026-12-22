@@ -5,6 +5,7 @@ import { API, API_TIMEOUT_MS, API_CONFIG_ERROR, getToken } from "./lib/api"
 import { parsePathname, getRoutePath, getRouteTitle, setAuthIntent, isPublicPortalPath } from "./lib/router"
 import { THEME, BRAND_NAME, BRAND_LOGO } from "./theme/tokens"
 import { useIsMobile } from "./lib/useIsMobile"
+import { ToastHost } from "./components/ui"
 import { WifiOff } from "lucide-react"
 
 // Eager: the shell itself. AuthPage is the first thing a signed-out visitor
@@ -16,6 +17,7 @@ import Sidebar from "./pages/Sidebar"
 
 // Lazy: one chunk per route.
 const Dashboard = lazy(() => import("./pages/Dashboard"))
+const ManagerDashboard = lazy(() => import("./pages/ManagerDashboard"))
 const NotificationsPage = lazy(() => import("./pages/NotificationsPage"))
 const TripPlannerPage = lazy(() => import("./pages/TripPlannerPage"))
 const ClaimsPage = lazy(() => import("./pages/ClaimsPage"))
@@ -459,9 +461,11 @@ export default function App() {
           {page === "dashboard" && (
             capabilities.manage_users
               ? <AdminDashboard profile={profile} setPage={navigate} isMobile={isMobile} />
-              : capabilities.approve_claims && !capabilities.submit_expenses
+              : capabilities.view_finance_desk
                 ? <FinanceDashboard profile={profile} capabilities={capabilities} setPage={navigate} />
-                : <Dashboard profile={profile} setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />
+                : (capabilities.view_manager_desk || capabilities.view_cfo_desk)
+                  ? <ManagerDashboard profile={profile} capabilities={capabilities} setPage={navigate} isMobile={isMobile} />
+                  : <Dashboard profile={profile} setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />
           )}
           {page === "notifications" && <NotificationsPage setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />}
           {page === "tripPlanner"  && <TripPlannerPage profile={profile} isMobile={isMobile} />}
@@ -472,9 +476,9 @@ export default function App() {
               ? <ClaimDetail claim={currentClaim} setPage={navigate} profile={profile} isMobile={isMobile} />
               : <div style={{ padding: 60, textAlign: "center", color: THEME.textMuted, fontSize: 13 }}>Loading claim…</div>
           )}
-          {page === "expenses"     && <AvailableExpensesPage setPage={navigate} isMobile={isMobile} />}
+          {page === "expenses"     && <AvailableExpensesPage profile={profile} setPage={navigate} setCurrent={handleSetCurrentClaim} isMobile={isMobile} />}
           {page === "analytics"    && <AnalyticsPage profile={profile} capabilities={capabilities} isMobile={isMobile} />}
-          {page === "approvals"    && <ApprovalsPage />}
+          {page === "approvals"    && <ApprovalsPage profile={profile} isMobile={isMobile} />}
           {page === "finance"      && <FinanceDashboard profile={profile} capabilities={capabilities} setPage={navigate} />}
           {page === "settlement"   && <SettlementPage profile={profile} capabilities={capabilities} />}
           {page === "policy"       && <PolicyPage session={session} profile={profile} capabilities={capabilities} />}
@@ -485,6 +489,7 @@ export default function App() {
 
         </Suspense>
       </div>
+      <ToastHost />
     </div>
   )
 }

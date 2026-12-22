@@ -12,8 +12,10 @@ from db import db, fetch_all_rows, insert_row, offload
 from deps import (Principal, get_current_user, get_principal, load_claim_in_company, load_own_claim,
                   require_submitter)
 from domain.duplicates import apply_duplicate_check
+from domain.accounting import resolve_gl_code
+from domain.allowances import check_allowance_for_expense
 from domain import mileage
-from domain.money import apply_fx, infer_currency_code, parse_amount_value
+from domain.money import apply_fx, get_company_currency, infer_currency_code, parse_amount_value
 from domain.status import compose_reason, resolve_expense_status
 from domain.util import sanitize_paging
 from domain.rules import evaluate_expense_rules
@@ -152,7 +154,8 @@ Rules:
             )
         normalized_currency = infer_currency_code(
             extracted.get("currency"),
-            extracted.get("total_amount")
+            extracted.get("total_amount"),
+            default_currency=get_company_currency(company_id),
         )
 
         # Parse line items and detect alcohol/prohibited spend
@@ -258,6 +261,7 @@ Rules:
             "employee_name": employee_name,
             "company_id": company_id,
             "expense_type": raw_cat,
+            "gl_code": resolve_gl_code(raw_cat),
             "transaction_date": extracted.get("date"),
             "vendor_name": extracted.get("merchant_name"),
             "city": extracted.get("city"),
@@ -287,6 +291,27 @@ Rules:
         expense = await offload(apply_fx, expense)
         if is_dup:
             expense["duplicate_of"] = existing_exp_id
+
+        within_allowance, allowance_msg = await offload(
+            check_allowance_for_expense,
+            company_id,
+            str(user.id),
+            raw_cat,
+            expense.get("amount_base") if expense.get("amount_base") is not None else normalized_amount,
+            extracted.get("date"),
+            expense.get("base_currency"),
+        )
+        if not within_allowance and allowance_msg:
+            expense["status"] = "Flagged"
+            expense["reason"] = allowance_msg
+            if isinstance(expense.get("audit"), dict):
+                expense["audit"]["is_compliant"] = False
+                expense["audit"].setdefault("rule_results", []).append({
+                    "rule_id": "monthly-category-allowance",
+                    "passed": False,
+                    "message": allowance_msg,
+                    "clause": "Monthly Category Allowance Limit",
+                })
 
         await offload(insert_row, "expenses", expense, "Expense")
 
@@ -340,7 +365,7 @@ async def add_expense(
     amount: float = Form(...),
     transaction_date: str = Form(""),
     vendor_name: str = Form(""),
-    currency: str = Form("USD"),
+    currency: Optional[str] = Form(None),
     city: str = Form(""),
     payment_type: str = Form(""),
     business_purpose: str = Form(""),
@@ -353,6 +378,7 @@ async def add_expense(
 ):
     company_id = principal.company_id
     user = principal.user
+    currency = (currency or get_company_currency(company_id)).strip().upper()
     if claim_id:
         await offload(load_own_claim, claim_id, principal)
     policy = await offload(get_policy, company_id)
@@ -394,6 +420,7 @@ async def add_expense(
         "employee_name": employee_name,
         "company_id": company_id,
         "expense_type": expense_type,
+        "gl_code": resolve_gl_code(expense_type),
         "amount": amount,
         "currency": currency,
         "business_purpose": business_purpose or None,
@@ -416,6 +443,18 @@ async def add_expense(
     }
 
     expense = await offload(apply_fx, expense)
+    within_allowance, allowance_msg = await offload(
+        check_allowance_for_expense,
+        company_id,
+        str(user.id),
+        expense_type,
+        expense.get("amount_base") if expense.get("amount_base") is not None else amount,
+        transaction_date,
+        expense.get("base_currency"),
+    )
+    if not within_allowance and allowance_msg:
+        expense["status"] = "Flagged"
+        expense["reason"] = allowance_msg
     expense = await offload(apply_duplicate_check, expense)
     duplicate_of = expense.pop("duplicate_of", None)
     res = await offload(insert_row, "expenses", expense, "Expense")
@@ -499,12 +538,33 @@ def available_expenses(limit: int = 0, offset: int = 0, user=Depends(get_current
     }
 
 
+def _load_owned_expense(expense_id: str, owner_id: str, *, require_draft_claim: bool = False, action: str = "modify") -> dict:
+    """Return an expense row owned by owner_id, handling UUID vs str comparisons."""
+    existing = db().table("expenses").select(
+        "id,employee_id,claim_id").eq("id", expense_id).single().execute()
+    if not existing.data or str(existing.data.get("employee_id") or "") != str(owner_id):
+        raise HTTPException(status_code=404, detail="Expense not found")
+
+    claim_id = existing.data.get("claim_id")
+    if require_draft_claim and claim_id:
+        c_res = db().table("claims").select("status,current_lane,submitted_at").eq("id", claim_id).limit(1).execute()
+        c_row = c_res.data[0] if c_res.data else {}
+        claim_status = str(c_row.get("status") or "Draft")
+        is_unsubmitted_draft = (
+            str(c_row.get("current_lane") or "").strip().lower() == "draft"
+            and not c_row.get("submitted_at")
+        )
+        if claim_status not in ("Draft", "Returned", "") and not is_unsubmitted_draft:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot {action} an expense attached to a submitted or approved claim.",
+            )
+    return existing.data
+
+
 @router.post("/expenses/{expense_id}/attach")
 def attach_expense(expense_id: str, claim_id: str = Form(...), principal: Principal = Depends(get_principal)):
-    existing = db().table("expenses").select(
-        "id,employee_id").eq("id", expense_id).single().execute()
-    if not existing.data or existing.data.get("employee_id") != principal.id:
-        raise HTTPException(status_code=404, detail="Expense not found")
+    _load_owned_expense(expense_id, principal.id)
 
     # The expense being the caller's was already checked; the claim being the
     # caller's was not. Without this, an employee could attach their expense
@@ -567,20 +627,10 @@ def receipt_link(expense_id: str, principal: Principal = Depends(get_principal))
 
 @router.delete("/expenses/{expense_id}")
 def delete_expense(expense_id: str, user=Depends(get_current_user)):
-    existing = db().table("expenses").select(
-        "id,employee_id,claim_id").eq("id", expense_id).single().execute()
-    if not existing.data or existing.data.get("employee_id") != str(user.id):
-        raise HTTPException(status_code=404, detail="Expense not found")
-
-    claim_id = existing.data.get("claim_id")
-    if claim_id:
-        c_res = db().table("claims").select("status").eq("id", claim_id).limit(1).execute()
-        claim_status = c_res.data[0].get("status") if c_res.data else "Draft"
-        if claim_status not in ("Draft", "Returned", ""):
-            raise HTTPException(
-                status_code=400,
-                detail="Cannot delete an expense attached to a submitted or approved claim.",
-            )
+    existing_row = _load_owned_expense(
+        expense_id, str(user.id), require_draft_claim=True, action="delete"
+    )
+    claim_id = existing_row.get("claim_id")
 
     db().table("expenses").delete().eq("id", expense_id).execute()
     if claim_id:
@@ -590,20 +640,10 @@ def delete_expense(expense_id: str, user=Depends(get_current_user)):
 
 @router.post("/expenses/{expense_id}/detach")
 def detach_expense(expense_id: str, user=Depends(get_current_user)):
-    existing = db().table("expenses").select(
-        "id,employee_id,claim_id").eq("id", expense_id).single().execute()
-    if not existing.data or existing.data.get("employee_id") != str(user.id):
-        raise HTTPException(status_code=404, detail="Expense not found")
-
-    claim_id = existing.data.get("claim_id")
-    if claim_id:
-        c_res = db().table("claims").select("status").eq("id", claim_id).limit(1).execute()
-        claim_status = c_res.data[0].get("status") if c_res.data else "Draft"
-        if claim_status not in ("Draft", "Returned", ""):
-            raise HTTPException(
-                status_code=400,
-                detail="Cannot detach an expense from a submitted or approved claim.",
-            )
+    existing_row = _load_owned_expense(
+        expense_id, str(user.id), require_draft_claim=True, action="detach"
+    )
+    claim_id = existing_row.get("claim_id")
 
     res = db().table("expenses").update(
         {"claim_id": None}).eq("id", expense_id).execute()

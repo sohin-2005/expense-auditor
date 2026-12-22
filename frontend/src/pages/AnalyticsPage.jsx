@@ -4,7 +4,7 @@ import { Download, RefreshCw, TrendingUp } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
 import {
-  Card, PageHeader, Stat, StatRow, Button, EmptyState, Notice, StatusBadge,
+  Card, PageHeader, Stat, StatRow, Button, EmptyState, StatusBadge,
 } from "../components/ui"
 
 // One accent hue for spend, with semantic colour reserved for verdicts. A
@@ -89,23 +89,6 @@ export default function AnalyticsPage({ profile, capabilities = {}, isMobile = f
         }
       />
 
-      {error && <Notice tone="bad">{error}</Notice>}
-
-      {/* Expenses left out of every figure on this page. Saying so is the
-          difference between an understated total and a wrong one. */}
-      {data?.unconverted?.count > 0 && (
-        <Notice tone="warn">
-          <strong>{data.unconverted.count}</strong>{" "}
-          {data.unconverted.count === 1 ? "expense is" : "expenses are"} missing from
-          these totals — no exchange rate on file for{" "}
-          {(data.unconverted.currencies || []).join(", ") || "their currency"}
-          {data.unconverted.original_amount
-            ? `, worth ${data.unconverted.original_amount.toLocaleString()} in their own currency`
-            : ""}.
-          {canSeeCompany && " Add a rate on the Finance Desk to include them."}
-        </Notice>
-      )}
-
       {loading && !data ? (
         <Card><EmptyState title="Loading analytics…" /></Card>
       ) : data && (
@@ -122,6 +105,68 @@ export default function AnalyticsPage({ profile, capabilities = {}, isMobile = f
                   hint="Flagged or rejected"
                   tone={flagged ? THEME.red : THEME.textPrimary} />
           </StatRow>
+
+          {data.allowance_status?.length > 0 && (
+            <Card title="Monthly Allowances & Remaining Balance" style={{ marginBottom: S.lg }}>
+              <div style={{
+                display: "grid",
+                gap: S.md,
+                gridTemplateColumns: isMobile ? "1fr" : "repeat(auto-fit, minmax(240px, 1fr))",
+              }}>
+                {data.allowance_status.map((item) => {
+                  const barColor =
+                    item.status === "exceeded" ? THEME.red
+                      : item.status === "near_limit" ? THEME.amber
+                        : THEME.green
+                  const pillBg =
+                    item.status === "exceeded" ? THEME.redDim
+                      : item.status === "near_limit" ? THEME.amberDim
+                        : THEME.greenDim
+                  const pillText =
+                    item.status === "exceeded"
+                      ? `Over by ${money(item.over_by, base)}`
+                      : `${money(item.remaining, base)} left`
+
+                  return (
+                    <div
+                      key={item.category}
+                      style={{
+                        border: `1px solid ${THEME.border}`,
+                        borderRadius: R.md,
+                        padding: `${S.md}px ${S.md}px`,
+                        background: THEME.surfaceAlt,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 700, color: THEME.textPrimary }}>
+                          {item.category}
+                        </span>
+                        <span style={{
+                          fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: R.pill,
+                          background: pillBg, color: barColor, whiteSpace: "nowrap",
+                        }}>
+                          {pillText}
+                        </span>
+                      </div>
+                      <div style={{ height: 7, background: THEME.surface, borderRadius: R.pill, overflow: "hidden", border: `1px solid ${THEME.border}`, marginBottom: 8 }}>
+                        <div style={{
+                          width: `${Math.min(100, item.percent_used)}%`,
+                          height: "100%",
+                          background: barColor,
+                          borderRadius: R.pill,
+                          transition: "width .35s ease",
+                        }} />
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: THEME.textSecond, fontVariantNumeric: "tabular-nums" }}>
+                        <span>Spent: <strong>{money(item.spent, base)}</strong></span>
+                        <span>Limit: {money(item.monthly_limit, base)}</span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </Card>
+          )}
 
           <div style={{ display: "grid", gap: S.lg, marginBottom: S.lg,
                         gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr" }}>
@@ -160,11 +205,6 @@ export default function AnalyticsPage({ profile, capabilities = {}, isMobile = f
                   </div>
                 )
               })}
-              <div style={{ ...T.small, fontSize: 11, color: THEME.textMuted,
-                            marginTop: S.md, lineHeight: 1.6 }}>
-                Compliance rate is the share approved by the policy audit on capture,
-                before any human decision.
-              </div>
             </Card>
           </div>
         </>

@@ -12,7 +12,7 @@ function AddExpenseModal({ claimId, profile, onClose, onAdd }) {
   const [scanning, setScanning] = useState(false)
   const [form, setForm] = useState({
     expense_type: "", gl_code: "", transaction_date: "", vendor_name: "",
-    amount: "", currency: "USD", city: "", payment_type: "Corporate Card",
+    amount: "", currency: profile?.company_currency || "INR", city: "", payment_type: "Corporate Card",
     business_purpose: "", invoice_number: ""
   })
   const [errors, setErrors] = useState({})

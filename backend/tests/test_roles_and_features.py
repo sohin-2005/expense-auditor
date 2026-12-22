@@ -72,10 +72,11 @@ def test_finance_may_rewrite_the_policy():
 
 
 @pytest.mark.parametrize("role,expected", [
-    ("employee", {"approve_claims": False, "manage_users": False, "edit_policy": False}),
-    ("manager", {"approve_claims": True, "manage_users": False, "edit_policy": False}),
-    ("finance", {"approve_claims": True, "manage_users": False, "edit_policy": True}),
-    ("admin", {"approve_claims": False, "manage_users": True, "edit_policy": True}),
+    ("employee", {"approve_claims": False, "manage_users": False, "edit_policy": False, "view_finance_desk": False, "view_manager_desk": False, "view_cfo_desk": False, "manage_payouts": False}),
+    ("manager", {"approve_claims": True, "manage_users": False, "edit_policy": False, "view_finance_desk": False, "view_manager_desk": True, "view_cfo_desk": False, "manage_payouts": False}),
+    ("finance", {"approve_claims": True, "manage_users": False, "edit_policy": True, "view_finance_desk": True, "view_manager_desk": False, "view_cfo_desk": False, "manage_payouts": True}),
+    ("cfo", {"approve_claims": True, "manage_users": False, "edit_policy": False, "view_finance_desk": False, "view_manager_desk": False, "view_cfo_desk": True, "manage_payouts": False}),
+    ("admin", {"approve_claims": False, "manage_users": True, "edit_policy": True, "view_finance_desk": False, "view_manager_desk": False, "view_cfo_desk": False, "manage_payouts": False}),
 ])
 def test_capabilities_match_the_gates(role, expected):
     """GET /me drives the navigation, so its answer must agree with what the
@@ -84,6 +85,16 @@ def test_capabilities_match_the_gates(role, expected):
     caps = _principal(role=role).capabilities()
     for key, value in expected.items():
         assert caps[key] is value, f"{role}: {key}"
+
+
+def test_manager_cannot_manage_payout_batches():
+    """Managers approve their team's claims; only Finance releases bank payout batches."""
+    manager = _principal(role="manager")
+    with pytest.raises(HTTPException) as exc:
+        deps.require_payout_manager(manager)
+    assert exc.value.status_code == 403
+    finance = _principal(role="finance")
+    assert deps.require_payout_manager(finance) is finance
 
 
 # ───────────────── admin guards ─────────────────
@@ -160,27 +171,25 @@ def test_unsupported_distance_units_are_refused(unit, monkeypatch):
     assert mileage.get_mileage_rate("acme", unit) is None
 
 
-# ───────────────── oversight roles do not file expenses ─────────────────
+# ───────────────── admin and cfo do not file expenses ─────────────────
 
 
-@pytest.mark.parametrize("role", ["finance", "admin"])
+@pytest.mark.parametrize("role", ["admin", "cfo"])
 def test_oversight_roles_cannot_submit_expenses(role):
     """Enforced on the server, not merely hidden in the navigation.
 
-    Hiding a button is a rendering choice; this is the rule. Without it,
-    "finance does not file its own expenses" would hold only for as long as
-    nobody typed the URL.
+    Admin configures roles and CFO approves executive/manager/finance claims,
+    so neither submits personal expenses.
     """
     principal = _principal(role=role)
     assert principal.submits_expenses is False
     with pytest.raises(HTTPException) as exc:
         deps.require_submitter(principal)
     assert exc.value.status_code == 403
-    # The message has to say what to do instead, or it reads as a bug.
-    assert "employee account" in exc.value.detail
+    assert "does not file" in exc.value.detail
 
 
-@pytest.mark.parametrize("role", ["employee", "manager"])
+@pytest.mark.parametrize("role", ["employee", "manager", "finance"])
 def test_submitting_roles_may_file_expenses(role):
     principal = _principal(role=role)
     assert principal.submits_expenses is True
@@ -191,7 +200,8 @@ def test_capabilities_report_submit_expenses():
     """The navigation renders from this, so it must agree with the gate."""
     assert _principal(role="employee").capabilities()["submit_expenses"] is True
     assert _principal(role="manager").capabilities()["submit_expenses"] is True
-    assert _principal(role="finance").capabilities()["submit_expenses"] is False
+    assert _principal(role="finance").capabilities()["submit_expenses"] is True
+    assert _principal(role="cfo").capabilities()["submit_expenses"] is False
     assert _principal(role="admin").capabilities()["submit_expenses"] is False
 
 

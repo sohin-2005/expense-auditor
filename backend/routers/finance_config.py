@@ -18,6 +18,8 @@ from psycopg import sql
 
 import config
 from db import get_pool
+from domain.allowances import DEFAULT_MONTHLY_ALLOWANCES
+from domain.money import get_company_currency, invalidate_company_currency
 from deps import (
     Principal,
     get_principal,
@@ -156,6 +158,7 @@ def get_company_settings(principal: Principal = Depends(require_policy_editor)):
         "receipt_mandatory_limit": 500.0,
         "submission_window_days": 30,
         "daily_meal_cap": 1500.0,
+        "category_allowances": dict(DEFAULT_MONTHLY_ALLOWANCES),
         "flagged_categories": list(DEFAULT_FLAGGED_CATEGORIES),
         "categories": list(DEFAULT_CATEGORIES),
         "require_project_code": False,
@@ -188,7 +191,7 @@ def get_company_settings(principal: Principal = Depends(require_policy_editor)):
         "domain": domain,
         "gstin": gstin,
         "currency": currency,
-        "base_currency": config.BASE_CURRENCY,
+        "base_currency": currency,
         "settings": settings,
         "mileage_rates": rates_list,
         "can_edit": principal.can_edit_policy,
@@ -267,6 +270,17 @@ def update_company_settings(
     if "finance_contact_email" in payload:
         settings_update["finance_contact_email"] = str(payload["finance_contact_email"]).strip()
 
+    if "category_allowances" in payload and isinstance(payload["category_allowances"], dict):
+        clean_allowances = {}
+        for k, v in payload["category_allowances"].items():
+            try:
+                num = float(v)
+                if num >= 0 and str(k).strip():
+                    clean_allowances[str(k).strip()] = round(num, 2)
+            except (TypeError, ValueError):
+                pass
+        settings_update["category_allowances"] = clean_allowances
+
     # Pass-through any explicit mileage rates in settings
     for key in ("mileage_rate_inr", "mileage_rate_km", "mileage_rate_mi"):
         if key in payload:
@@ -302,6 +316,7 @@ def update_company_settings(
             )
             updated_row = cur.fetchone()
 
+    invalidate_company_currency(company_id)
     logger.info("company settings updated company=%s by=%s", company_id, principal.id)
     return {
         "success": True,

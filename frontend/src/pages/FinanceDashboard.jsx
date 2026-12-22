@@ -7,9 +7,10 @@ import {
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, Notice, Input, Select, ConfirmDialog,
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, Input, Select, ConfirmDialog,
 } from "../components/ui"
 
 export default function FinanceDashboard({ profile, capabilities = {}, setPage }) {
@@ -46,6 +47,15 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
     receipt_mandatory_limit: "500",
     submission_window_days: "30",
     daily_meal_cap: "1500",
+    category_allowances: {
+      Utilities: "1000",
+      Meals: "5000",
+      "Ground Transportation": "3000",
+      Software: "2500",
+      "Office Supplies": "2000",
+      Lodging: "15000",
+      Airfare: "25000",
+    },
     require_project_code: false,
     finance_contact_email: "",
     flagged_categories: ["Alcohol", "Personal Entertainment", "Gambling", "Traffic Fines"],
@@ -87,6 +97,18 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
           receipt_mandatory_limit: String(s.receipt_mandatory_limit ?? 500),
           submission_window_days: String(s.submission_window_days ?? 30),
           daily_meal_cap: String(s.daily_meal_cap ?? 1500),
+          category_allowances: Object.fromEntries(
+            Object.entries({
+              Utilities: 1000,
+              Meals: 5000,
+              "Ground Transportation": 3000,
+              Software: 2500,
+              "Office Supplies": 2000,
+              Lodging: 15000,
+              Airfare: 25000,
+              ...(s.category_allowances || {}),
+            }).map(([k, v]) => [k, String(v ?? 0)])
+          ),
           require_project_code: Boolean(s.require_project_code),
           finance_contact_email: s.finance_contact_email || "",
           flagged_categories: s.flagged_categories || ["Alcohol", "Personal Entertainment", "Gambling", "Traffic Fines"],
@@ -105,19 +127,19 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
   const addRate = async () => {
     const code = newCode.trim().toUpperCase()
     const rate = parseFloat(newRate)
-    if (!code) { setError("Enter a currency code."); return }
-    if (!(rate > 0)) { setError("Enter a rate greater than zero."); return }
+    if (!code) { toast.error("Enter a currency code."); return }
+    if (!(rate > 0)) { toast.error("Enter a rate greater than zero."); return }
     setSavingRate(true); setError(""); setFlash("")
     try {
       const token = await getToken()
       await axios.post(`${API}/admin/fx-rates`,
         { currency: code, rate_to_base: rate },
         { headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS })
-      setFlash(`Rate saved. ${code} expenses will convert from now on.`)
+      toast.success(`Rate saved for ${code}`)
       setNewCode(""); setNewRate("")
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not save that rate.")
+      toast.error(e.response?.data?.detail || "Could not save that rate.")
     }
     setSavingRate(false)
   }
@@ -125,7 +147,7 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
   // Add / Update Mileage Rate
   const saveMileageRate = async () => {
     const rateNum = parseFloat(mileageRate)
-    if (!(rateNum > 0)) { setError("Enter a mileage rate greater than zero."); return }
+    if (!(rateNum > 0)) { toast.error("Enter a mileage rate greater than zero."); return }
     setSavingMileage(true); setError(""); setFlash("")
     try {
       const token = await getToken()
@@ -135,11 +157,11 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
         currency: (mileageCurrency || "INR").trim().toUpperCase(),
         effective_from: mileageEffective || new Date().toISOString().slice(0, 10),
       }, { headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS })
-      setFlash(`Mileage rate saved (${mileageCurrency} ${rateNum} / ${mileageUnit}). Employees can now claim journeys.`)
+      toast.success(`Mileage rate saved (${mileageCurrency} ${rateNum} / ${mileageUnit})`)
       setMileageRate("")
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not save mileage rate.")
+      toast.error(e.response?.data?.detail || "Could not save mileage rate.")
     }
     setSavingMileage(false)
   }
@@ -160,11 +182,11 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
         : `${API}/finance/mileage-rate?unit=${unit}`
       await axios.delete(url, { headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS })
       setConfirmRate(null)
-      setFlash(`Mileage rate for ${unit} removed.`)
+      toast.success(`Mileage rate for ${unit} removed`)
       await load()
     } catch (e) {
       setConfirmRate(null)
-      setError(e.response?.data?.detail || "Could not delete mileage rate.")
+      toast.error(e.response?.data?.detail || "Could not delete mileage rate.")
     }
     setDeletingRate(false)
   }
@@ -177,10 +199,10 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
       const res = await axios.post(`${API}/finance/quick-setup-mileage`, { preset: presetKey }, {
         headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
       })
-      setFlash(`Applied standard preset '${res.data?.label || presetKey}'. Mileage rates & thresholds are active!`)
+      toast.success(`Applied ${res.data?.label || presetKey} preset`)
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not apply quick preset.")
+      toast.error(e.response?.data?.detail || "Could not apply quick preset.")
     }
     setApplyingPreset(false)
   }
@@ -200,6 +222,9 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
         receipt_mandatory_limit: parseFloat(companyForm.receipt_mandatory_limit) || 0,
         submission_window_days: parseInt(companyForm.submission_window_days) || 30,
         daily_meal_cap: parseFloat(companyForm.daily_meal_cap) || 0,
+        category_allowances: Object.fromEntries(
+          Object.entries(companyForm.category_allowances || {}).map(([k, v]) => [k, parseFloat(v) || 0])
+        ),
         require_project_code: Boolean(companyForm.require_project_code),
         finance_contact_email: companyForm.finance_contact_email.trim(),
         flagged_categories: companyForm.flagged_categories,
@@ -207,10 +232,10 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
       await axios.post(`${API}/finance/company-settings`, payload, {
         headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
       })
-      setFlash("Company governance policy & thresholds updated successfully.")
+      toast.success("Company settings updated")
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not save company configuration.")
+      toast.error(e.response?.data?.detail || "Could not save company configuration.")
     }
     setSavingCompany(false)
   }
@@ -251,9 +276,6 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
           </div>
         }
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
 
       {/* Primary Tab Switcher */}
       <div style={{
@@ -309,24 +331,6 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
 
       {activeTab === "queue" && (
         <>
-          {data?.retrieval_mode === "shadow" && (
-            <Notice tone="info">
-              Policy retrieval is in <strong>shadow</strong> mode, so verdicts are still
-              decided by keyword matching and citations are not enforced. Ask your
-              administrator to switch it to <code>vector</code> once the comparison logs look right.
-            </Notice>
-          )}
-
-          {data?.unconverted?.count > 0 && (
-            <Notice tone="warn">
-              <strong>{data.unconverted.count}</strong>{" "}
-              {data.unconverted.count === 1 ? "expense is" : "expenses are"} missing from
-              every total — no exchange rate on file for{" "}
-              {data.unconverted.currencies.join(", ")}.
-              {canEditRates && " Add one below and they will be included."}
-            </Notice>
-          )}
-
           {mileageRatesList.length === 0 && (
             <div style={{
               display: "flex", alignItems: "center", justifyContent: "space-between",
@@ -355,22 +359,6 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
             </div>
           )}
 
-          <StatRow>
-            <Stat label="Awaiting decision" value={data?.awaiting_decision ?? "—"}
-                  hint="Submitted claims"
-                  tone={data?.awaiting_decision ? THEME.blue : undefined}
-                  onClick={() => setPage?.("approvals")} />
-            <Stat label="Value in queue"
-                  value={data ? money(data.awaiting_value, base) : "—"}
-                  hint="Not yet approved" />
-            <Stat label="Flagged claims" value={data?.flagged_claims ?? "—"}
-                  hint="Need policy review"
-                  tone={data?.flagged_claims ? THEME.amber : undefined} />
-            <Stat label="Unverified citations" value={data?.unverified_citations ?? "—"}
-                  hint="Verdict could not be grounded"
-                  tone={data?.unverified_citations ? THEME.red : undefined} />
-          </StatRow>
-
           <div style={{ display: "grid", gap: S.lg, gridTemplateColumns: "1fr", marginBottom: S.lg }}>
             <Card title="Approval queue" pad={false}
                   action={<Button variant="ghost" onClick={() => setPage?.("approvals")}>Open approvals</Button>}>
@@ -397,7 +385,7 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
                               {c.report_name || "Untitled claim"}
                             </Td>
                             <Td>{c.employee_name || "—"}</Td>
-                            <Td align="right" mono>{money(c.total_amount)}</Td>
+                            <Td align="right" mono>{money(c.total_amount, base)}</Td>
                             <Td>{(c.submitted_at || c.created_at || "").slice(0, 10) || "—"}</Td>
                           </tr>
                         ))}
@@ -433,7 +421,7 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
                               {c.report_name || "Untitled claim"}
                             </Td>
                             <Td>{c.employee_name || "—"}</Td>
-                            <Td align="right" mono>{money(c.total_amount)}</Td>
+                            <Td align="right" mono>{money(c.total_amount, base)}</Td>
                             <Td>{(c.created_at || "").slice(0, 10) || "—"}</Td>
                           </tr>
                         ))}
@@ -766,6 +754,31 @@ export default function FinanceDashboard({ profile, capabilities = {}, setPage }
                   <div style={{ fontSize: 11, color: THEME.textMuted, marginTop: -8, marginBottom: 12 }}>
                     Maximum defensible single-day meal spend allowed without special executive sign-off.
                   </div>
+                </div>
+              </div>
+
+              {/* Monthly Category Allowances */}
+              <div style={{ marginTop: S.md, paddingTop: S.md, borderTop: `1px solid ${THEME.border}` }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: THEME.textPrimary, marginBottom: 4 }}>
+                  Monthly Employee Allowances ({companyForm.currency})
+                </div>
+                <div style={{ fontSize: 12, color: THEME.textSecond, marginBottom: S.md }}>
+                  Set monthly spending limits per category (e.g. Wi-Fi / Utilities, Meals, Travel). Employees see their remaining balance in My Spend.
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: S.sm }}>
+                  {Object.entries(companyForm.category_allowances || {}).map(([cat, val]) => (
+                    <Input
+                      key={cat}
+                      label={cat === "Utilities" ? "Utilities (Wi-Fi / Phone)" : cat}
+                      type="number"
+                      step="any"
+                      value={val}
+                      onChange={e => setCompanyForm(f => ({
+                        ...f,
+                        category_allowances: { ...(f.category_allowances || {}), [cat]: e.target.value },
+                      }))}
+                    />
+                  ))}
                 </div>
               </div>
 

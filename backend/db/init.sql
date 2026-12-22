@@ -356,18 +356,30 @@ select jsonb_build_object(
 $$;
 
 -- ── default seeds ─────────────────────────────────────────────────
-insert into public.mileage_rates (company_id, unit, rate, currency)
-values ('default', 'km', 0.21, 'USD')
+insert into public.mileage_rates (company_id, unit, rate, currency, effective_from)
+values ('default', 'km', 0.21, 'USD', date '2020-01-01')
 on conflict (company_id, unit, effective_from) do nothing;
 
 insert into public.fx_rates (base_currency, currency, rate_date, rate_to_base, source)
 values 
-  ('USD', 'USD', current_date, 1.0000, 'seed'),
-  ('USD', 'EUR', current_date, 1.0850, 'seed'),
-  ('USD', 'GBP', current_date, 1.2700, 'seed'),
-  ('USD', 'INR', current_date, 0.0120, 'seed'),
-  ('USD', 'CAD', current_date, 0.7400, 'seed'),
-  ('USD', 'AUD', current_date, 0.6500, 'seed')
+  ('USD', 'USD', date '2020-01-01', 1.0000, 'seed'),
+  ('USD', 'EUR', date '2020-01-01', 1.0850, 'seed'),
+  ('USD', 'GBP', date '2020-01-01', 1.2700, 'seed'),
+  ('USD', 'INR', date '2020-01-01', 0.0120, 'seed'),
+  ('USD', 'CAD', date '2020-01-01', 0.7400, 'seed'),
+  ('USD', 'AUD', date '2020-01-01', 0.6500, 'seed'),
+  ('USD', 'SGD', date '2020-01-01', 0.7400, 'seed'),
+  ('USD', 'AED', date '2020-01-01', 0.2723, 'seed'),
+  ('USD', 'JPY', date '2020-01-01', 0.0067, 'seed'),
+  ('INR', 'INR', date '2020-01-01', 1.0000, 'seed'),
+  ('INR', 'USD', date '2020-01-01', 83.3333, 'seed'),
+  ('INR', 'EUR', date '2020-01-01', 90.4167, 'seed'),
+  ('INR', 'GBP', date '2020-01-01', 105.8333, 'seed'),
+  ('INR', 'CAD', date '2020-01-01', 61.6667, 'seed'),
+  ('INR', 'AUD', date '2020-01-01', 54.1667, 'seed'),
+  ('INR', 'SGD', date '2020-01-01', 61.6667, 'seed'),
+  ('INR', 'AED', date '2020-01-01', 22.6917, 'seed'),
+  ('INR', 'JPY', date '2020-01-01', 0.5583, 'seed')
 on conflict (base_currency, currency, rate_date) do nothing;
 
 -- ── 008: Automation Blueprint ─────────────────────────────────────
@@ -452,7 +464,7 @@ create table if not exists public.approval_steps (
   id            uuid primary key default gen_random_uuid(),
   claim_id      uuid not null references public.claims(id) on delete cascade,
   step_order    int not null default 1,
-  approver_role text not null check (approver_role in ('manager', 'finance', 'senior_mgmt')),
+  approver_role text not null check (approver_role in ('manager', 'finance', 'cfo', 'senior_mgmt')),
   approver_id   uuid references public.profiles(id),
   decision      text not null default 'pending' check (decision in ('pending', 'approved', 'returned', 'rejected')),
   comment       text,
@@ -552,7 +564,7 @@ create table if not exists public.company_roster (
   employee_id_code text,
   email            text not null,
   full_name        text not null,
-  role             text not null default 'employee' check (role in ('employee', 'manager', 'finance', 'admin')),
+  role             text not null default 'employee' check (role in ('employee', 'manager', 'finance', 'cfo', 'admin')),
   department       text,
   status           text not null default 'active' check (status in ('active', 'invited', 'deactivated')),
   user_id          uuid references public.users(id) on delete set null,
@@ -578,3 +590,10 @@ create index if not exists idx_profiles_employee_code on public.profiles(company
 alter table public.expenses
   add column if not exists has_alcohol boolean not null default false,
   add column if not exists line_items  jsonb not null default '[]'::jsonb;
+
+-- ── 011: Employee payout bank & UPI details on profiles ───────────
+alter table public.profiles
+  add column if not exists bank_account_holder text,
+  add column if not exists bank_account_number text,
+  add column if not exists bank_ifsc           text,
+  add column if not exists upi_id              text;

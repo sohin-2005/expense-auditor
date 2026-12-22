@@ -2,14 +2,15 @@ import { useState, useEffect } from "react"
 import axios from "axios"
 import {
   ClipboardList, Plus, RefreshCw, ChevronRight, Clock, CheckCircle2,
-  AlertTriangle, Wallet, Trash2,
+  Wallet, Trash2,
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
-import { canDeleteClaim, formatClaimDate, getClaimDisplayName, normalizeStatus } from "../lib/format"
+import { toast } from "../lib/toast"
+import { canDeleteClaim, formatClaimDate, getClaimDisplayName, isClaimApprovedStatus, isClaimPendingStatus, normalizeStatus } from "../lib/format"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, StatusBadge, Notice, ConfirmDialog,
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, StatusBadge, ConfirmDialog,
 } from "../components/ui"
 import CreateClaimModal from "./CreateClaimModal"
 
@@ -59,6 +60,7 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
 
   const onCreated = (claim) => {
     setCreating(false)
+    toast.success("Claim created")
     setCurrent?.(claim)
     setPage?.("claimDetail")
   }
@@ -79,27 +81,22 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
       const headers = { Authorization: `Bearer ${await getToken()}` }
       await axios.delete(`${API}/claims/${target.id}`, { headers, timeout: API_TIMEOUT_MS })
       setConfirmClaim(null)
+      toast.success("Claim deleted")
       await load()
     } catch (err) {
       setConfirmClaim(null)
-      setError(err.response?.data?.detail || "Could not delete this claim.")
+      toast.error(err.response?.data?.detail || "Could not delete this claim.")
     }
     setDeletingId("")
   }
 
-  const by = (s) => claims.filter(c => normalizeStatus(c.status) === s)
-  const drafts = by("Draft")
-  const pending = by("Pending Approval")
-  const approved = by("Approved")
-  const attention = [...by("Flagged"), ...by("Rejected")]
+  const by = (s) => {
+    if (s === "Approved") return claims.filter(c => isClaimApprovedStatus(c.status))
+    if (s === "Pending Approval") return claims.filter(c => isClaimPendingStatus(c.status))
+    return claims.filter(c => normalizeStatus(c.status) === s)
+  }
 
-  const owed = approved
-    .filter(c => String(c.reimbursement_status || "Not started") !== "Paid")
-    .reduce((s, c) => s + Number(c.total_amount || 0), 0)
-
-  const visible = filter === "all"
-    ? claims
-    : claims.filter(c => normalizeStatus(c.status) === filter)
+  const visible = filter === "all" ? claims : by(filter)
 
   const sorted = [...visible].sort((a, b) =>
     String(b.submitted_at || b.created_at || "").localeCompare(
@@ -124,32 +121,6 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
           </>
         }
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-
-      {unfiled > 0 && (
-        <Notice tone="info">
-          <strong>{unfiled}</strong> {unfiled === 1 ? "expense is" : "expenses are"} not
-          attached to any claim, so {unfiled === 1 ? "it is" : "they are"} not being
-          reimbursed.{" "}
-          <button onClick={() => setPage?.("expenses")} style={linkBtn}>File them</button>
-        </Notice>
-      )}
-
-      <StatRow>
-        <Stat label="Awaiting reimbursement" value={loading ? "—" : money(owed)}
-              hint="Approved but unpaid"
-              tone={owed > 0 ? THEME.accent : undefined} />
-        <Stat label="Awaiting decision" value={loading ? "—" : pending.length}
-              hint="With an approver"
-              tone={pending.length ? THEME.blue : undefined} />
-        <Stat label="Drafts" value={loading ? "—" : drafts.length}
-              hint="Never submitted"
-              tone={drafts.length ? THEME.amber : undefined} />
-        <Stat label="Needs attention" value={loading ? "—" : attention.length}
-              hint="Flagged or rejected"
-              tone={attention.length ? THEME.red : undefined} />
-      </StatRow>
 
       <Card
         title="Your claims"
@@ -210,11 +181,11 @@ export default function ClaimsPage({ profile, setPage, setCurrent, isMobile = fa
                         </Td>
                         <Td><StatusBadge status={c.status} /></Td>
                         <Td>
-                          {status === "Approved"
+                          {isClaimApprovedStatus(c.status)
                             ? <Payment state={c.reimbursement_status} />
                             : <span style={{ ...T.small, color: THEME.textMuted }}>—</span>}
                         </Td>
-                        <Td align="right" mono>{money(c.total_amount)}</Td>
+                        <Td align="right" mono>{money(c.total_amount, profile?.company_currency || c.currency)}</Td>
                         <Td>{formatClaimDate(c)}</Td>
                         <Td align="right">
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>

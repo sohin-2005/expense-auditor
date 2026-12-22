@@ -156,12 +156,13 @@ def get_current_user(authorization: str = Header(None)) -> AuthUser:
 EMPLOYEE_ROLE = "employee"
 MANAGER_ROLE = "manager"
 FINANCE_ROLE = "finance"
+CFO_ROLE = "cfo"
 ADMIN_ROLE = "admin"
 
-ALL_ROLES = (EMPLOYEE_ROLE, MANAGER_ROLE, FINANCE_ROLE, ADMIN_ROLE)
+ALL_ROLES = (EMPLOYEE_ROLE, MANAGER_ROLE, FINANCE_ROLE, CFO_ROLE, ADMIN_ROLE)
 
 # Can act on other people's money.
-PRIVILEGED_ROLES = frozenset({MANAGER_ROLE, FINANCE_ROLE})
+PRIVILEGED_ROLES = frozenset({MANAGER_ROLE, FINANCE_ROLE, CFO_ROLE})
 
 # Can manage users, roles and deployment configuration.
 ADMIN_ROLES = frozenset({ADMIN_ROLE})
@@ -169,8 +170,10 @@ ADMIN_ROLES = frozenset({ADMIN_ROLE})
 # Can change the policy and the exchange rates everything is measured against.
 POLICY_ROLES = frozenset({FINANCE_ROLE, ADMIN_ROLE})
 
-# Files their own expenses. Oversight roles deliberately do not.
-SUBMITTER_ROLES = frozenset({EMPLOYEE_ROLE, MANAGER_ROLE})
+# Files their own expenses. Managers and Finance file personal expenses too,
+# routed up to a higher-level executive (CFO) rather than self-approved.
+# Admin and CFO do not submit expenses here (separation of duties).
+SUBMITTER_ROLES = frozenset({EMPLOYEE_ROLE, MANAGER_ROLE, FINANCE_ROLE})
 
 
 class Principal:
@@ -202,16 +205,27 @@ class Principal:
         return self.role in ADMIN_ROLES
 
     @property
+    def is_finance(self) -> bool:
+        """Finance controller: owns company-wide desk, FX/policy, and bank payouts."""
+        return self.role == FINANCE_ROLE
+
+    @property
+    def is_manager(self) -> bool:
+        """Direct manager: reviews and validates team claims for legitimacy."""
+        return self.role == MANAGER_ROLE
+
+    @property
+    def is_cfo(self) -> bool:
+        """Executive / CFO approver: reviews manager, finance, and executive claims."""
+        return self.role == CFO_ROLE
+
+    @property
     def submits_expenses(self) -> bool:
         """Files their own receipts, claims, mileage and trips.
 
-        False for finance and admin. Those are oversight roles: an admin who
-        can also file and approve their own spend collapses the separation
-        the four roles exist to create, and the navigation gets quieter for
-        it -- nobody has to scroll past a Scan Receipt button they will never
-        press. Someone in finance who genuinely travels should hold a second
-        employee account, the same way they would in any expense system with
-        real separation of duties.
+        Enabled for employee, manager, and finance (with higher-level CFO
+        approval for manager and finance claims). Disabled for admin and cfo
+        to keep role separation intact.
         """
         return self.role in SUBMITTER_ROLES
 
@@ -230,7 +244,11 @@ class Principal:
             "role": self.role,
             "submit_expenses": self.submits_expenses,
             "approve_claims": self.is_privileged,
+            "view_manager_desk": self.is_manager,
+            "view_cfo_desk": self.is_cfo,
             "view_company_analytics": self.is_privileged,
+            "view_finance_desk": self.is_finance,
+            "manage_payouts": self.is_finance,
             "edit_policy": self.can_edit_policy,
             "manage_rates": self.can_edit_policy,
             "manage_users": self.is_admin,
@@ -306,7 +324,27 @@ def require_finance(principal: Principal = Depends(get_principal)) -> Principal:
     if not principal.is_privileged:
         raise HTTPException(
             status_code=403,
-            detail="This action requires a manager or finance role.",
+            detail="This action requires a manager, finance, or CFO role.",
+        )
+    return principal
+
+
+def require_cfo(principal: Principal = Depends(get_principal)) -> Principal:
+    """Gate for executive / CFO approval actions."""
+    if not principal.is_cfo:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the CFO / Executive approver can decide this claim.",
+        )
+    return principal
+
+
+def require_payout_manager(principal: Principal = Depends(get_principal)) -> Principal:
+    """Gate for Finance-only bank settlement batches, release, and GST ITC registers."""
+    if not principal.is_finance:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the finance team can manage payout batches and bank disbursements.",
         )
     return principal
 

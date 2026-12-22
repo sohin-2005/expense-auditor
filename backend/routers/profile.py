@@ -9,6 +9,7 @@ import bcrypt
 import config
 from db import db, get_pool, offload, verify_password
 from deps import Principal, get_principal
+from domain.money import get_company_currency
 from domain.credentials import (SECURITY_QUESTIONS, hash_answer,
                                 validate_password)
 
@@ -28,7 +29,10 @@ ALLOWED_AVATAR_TYPES = {
 # purpose: it is the tenant key, it decides whose data you can see, and it is
 # an administrator's decision. company_name is the human label for the same
 # organisation and is safe to edit.
-EDITABLE = ("full_name", "phone", "job_title", "company_name")
+EDITABLE = (
+    "full_name", "phone", "job_title", "company_name",
+    "bank_account_holder", "bank_account_number", "bank_ifsc", "upi_id",
+)
 
 
 def _avatar_url(path):
@@ -48,7 +52,12 @@ def _shape(profile: dict, email: str | None) -> dict:
         "job_title": profile.get("job_title"),
         "company_name": profile.get("company_name"),
         "company_id": profile.get("company_id"),
+        "company_currency": get_company_currency(profile.get("company_id")),
         "role": str(profile.get("role") or "employee").strip().lower(),
+        "bank_account_holder": profile.get("bank_account_holder"),
+        "bank_account_number": profile.get("bank_account_number"),
+        "bank_ifsc": profile.get("bank_ifsc"),
+        "upi_id": profile.get("upi_id"),
         "avatar_url": _avatar_url(profile.get("avatar_path")),
         "has_security_question": bool(profile.get("security_question")),
         "security_question": profile.get("security_question"),
@@ -116,6 +125,21 @@ def update_profile(
                 raise HTTPException(
                     status_code=400,
                     detail="That does not look like a phone number.")
+        if field == "bank_account_number" and value:
+            cleaned_acc = re.sub(r"\s+", "", value)
+            if not re.fullmatch(r"[0-9]{6,22}", cleaned_acc):
+                raise HTTPException(status_code=400, detail="Bank account number must be 6–22 digits.")
+            value = cleaned_acc
+        if field == "bank_ifsc" and value:
+            cleaned_ifsc = value.upper().replace(" ", "")
+            if not re.fullmatch(r"[A-Z0-9]{6,15}", cleaned_ifsc):
+                raise HTTPException(status_code=400, detail="IFSC / routing code must be alphanumeric (6–15 chars).")
+            value = cleaned_ifsc
+        if field == "upi_id" and value:
+            cleaned_upi = value.lower().replace(" ", "")
+            if "@" not in cleaned_upi or len(cleaned_upi) < 5:
+                raise HTTPException(status_code=400, detail="Enter a valid UPI ID (e.g. name@bank).")
+            value = cleaned_upi
         update[field] = value or None
 
     if not update:

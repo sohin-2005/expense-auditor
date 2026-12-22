@@ -20,6 +20,7 @@ PROCESSING = "Processing"
 AUTO_APPROVED = "AutoApproved"
 PENDING_MANAGER = "PendingManager"
 PENDING_FINANCE = "PendingFinance"
+PENDING_CFO = "PendingCFO"
 APPROVED = "Approved"
 PARTIALLY_APPROVED = "PartiallyApproved"
 NEEDS_INFO = "NeedsInfo"
@@ -35,6 +36,7 @@ ALL_CLAIM_STATES = {
     AUTO_APPROVED,
     PENDING_MANAGER,
     PENDING_FINANCE,
+    PENDING_CFO,
     APPROVED,
     PARTIALLY_APPROVED,
     NEEDS_INFO,
@@ -48,11 +50,12 @@ ALL_CLAIM_STATES = {
 # ── Allowed Transitions (From -> Set of Allowed To) ────────────────
 VALID_TRANSITIONS = {
     DRAFT: {PROCESSING},
-    PROCESSING: {AUTO_APPROVED, PENDING_MANAGER, PENDING_FINANCE, APPROVED},
+    PROCESSING: {AUTO_APPROVED, PENDING_MANAGER, PENDING_FINANCE, PENDING_CFO, APPROVED},
     AUTO_APPROVED: {SCHEDULED, PENDING_FINANCE, REJECTED},
-    PENDING_MANAGER: {PENDING_FINANCE, APPROVED, RETURNED, REJECTED},
-    PENDING_FINANCE: {APPROVED, PARTIALLY_APPROVED, NEEDS_INFO, RETURNED, REJECTED},
-    NEEDS_INFO: {PENDING_FINANCE, PENDING_MANAGER},
+    PENDING_MANAGER: {PENDING_FINANCE, PENDING_CFO, APPROVED, RETURNED, REJECTED},
+    PENDING_FINANCE: {APPROVED, PARTIALLY_APPROVED, PENDING_CFO, NEEDS_INFO, RETURNED, REJECTED},
+    PENDING_CFO: {APPROVED, PARTIALLY_APPROVED, NEEDS_INFO, RETURNED, REJECTED},
+    NEEDS_INFO: {PENDING_FINANCE, PENDING_MANAGER, PENDING_CFO},
     RETURNED: {DRAFT},
     APPROVED: {SCHEDULED, PENDING_FINANCE, REJECTED},
     PARTIALLY_APPROVED: {SCHEDULED},
@@ -73,6 +76,8 @@ def canonical_claim_state(state: str) -> str:
         "pendingapproval": PENDING_MANAGER,
         "pendingmanager": PENDING_MANAGER,
         "pendingfinance": PENDING_FINANCE,
+        "pendingcfo": PENDING_CFO,
+        "cfo": PENDING_CFO,
         "approved": APPROVED,
         "partiallyapproved": PARTIALLY_APPROVED,
         "needsinfo": NEEDS_INFO,
@@ -105,7 +110,7 @@ def check_transition_permission(
     is_owner = (owner_id == str(actor_id)) if owner_id else True
 
     if actor_type == "system" or actor_type == "ai":
-        if from_state == PROCESSING and to_state in {AUTO_APPROVED, PENDING_MANAGER, PENDING_FINANCE, APPROVED}:
+        if from_state == PROCESSING and to_state in {AUTO_APPROVED, PENDING_MANAGER, PENDING_FINANCE, PENDING_CFO, APPROVED}:
             return True, None
         if from_state == SCHEDULED and to_state in {PAID, PAYOUT_FAILED}:
             return True, None
@@ -117,8 +122,8 @@ def check_transition_permission(
             return False, "Only the claim owner can submit the claim"
         return True, None
 
-    if from_state == NEEDS_INFO and to_state in {PENDING_FINANCE, PENDING_MANAGER}:
-        if not is_owner and actor_role not in {"admin", "finance"}:
+    if from_state == NEEDS_INFO and to_state in {PENDING_FINANCE, PENDING_MANAGER, PENDING_CFO}:
+        if not is_owner and actor_role not in {"admin", "finance", "cfo"}:
             return False, "Only the claim owner can respond to information requests"
         return True, None
 
@@ -133,13 +138,18 @@ def check_transition_permission(
             return False, "Self-approval violation: You cannot decide your own expense claim"
 
         if from_state == PENDING_MANAGER:
-            if actor_role not in {"manager", "finance", "admin"}:
-                return False, "Manager or Finance role required to decide this claim"
+            if actor_role not in {"manager", "finance", "cfo"}:
+                return False, "Manager, Finance, or CFO role required to decide this claim"
             return True, None
 
         if from_state == PENDING_FINANCE:
-            if actor_role not in {"finance", "admin"}:
-                return False, "Finance role required to decide this claim"
+            if actor_role not in {"finance", "cfo"}:
+                return False, "Finance or CFO role required to decide this claim"
+            return True, None
+
+        if from_state == PENDING_CFO:
+            if actor_role != "cfo":
+                return False, "CFO / Executive role required to approve Manager or Finance claims"
             return True, None
 
     if from_state in {APPROVED, AUTO_APPROVED, PARTIALLY_APPROVED} and to_state == SCHEDULED:

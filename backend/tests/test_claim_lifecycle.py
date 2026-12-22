@@ -237,3 +237,51 @@ def test_delete_applied_non_approved_claims(monkeypatch, claim_row):
     assert len(deleted) == 1
     assert detached == [{"claim_id": None}]
 
+
+def test_delete_and_detach_expense_handle_uuid_employee_id(monkeypatch):
+    """psycopg returns uuid.UUID for uuid columns; owner checks must normalize with str()."""
+    import uuid
+    import routers.expenses as expense_routes
+
+    uid = uuid.UUID("11111111-1111-1111-1111-111111111111")
+    deleted_ids = []
+
+    class _Q:
+        def __init__(self, table):
+            self.table = table
+            self.mode = None
+            self.target_id = None
+        def select(self, *a, **k):
+            self.mode = "select"
+            return self
+        def delete(self):
+            self.mode = "delete"
+            return self
+        def update(self, payload):
+            self.mode = "update"
+            return self
+        def eq(self, col, val):
+            if col == "id":
+                self.target_id = val
+            return self
+        def single(self): return self
+        def limit(self, *a, **k): return self
+        def execute(self):
+            if self.mode == "delete" and self.table == "expenses":
+                deleted_ids.append(self.target_id)
+                return type("R", (), {"data": []})()
+            if self.mode == "update" and self.table == "expenses":
+                return type("R", (), {"data": [{"id": self.target_id, "claim_id": None}]})()
+            return type("R", (), {"data": {"id": "exp-1", "employee_id": uid, "claim_id": None}})()
+
+    monkeypatch.setattr(expense_routes, "db",
+                        lambda: type("DB", (), {"table": lambda s, n: _Q(n)})())
+
+    user = type("U", (), {"id": str(uid)})()
+    del_res = expense_routes.delete_expense(expense_id="exp-1", user=user)
+    assert del_res == {"success": True, "deleted": "exp-1"}
+    assert deleted_ids == ["exp-1"]
+
+    detach_res = expense_routes.detach_expense(expense_id="exp-1", user=user)
+    assert detach_res["expense"]["claim_id"] is None
+

@@ -15,7 +15,8 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from db import db
-from deps import Principal, require_finance
+from deps import Principal, require_payout_manager
+from domain.accounting import resolve_gl_code
 from domain.state_machine import transition_claim, SCHEDULED, PAID, PAYOUT_FAILED
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ router = APIRouter()
 
 
 @router.get("/payout-batches")
-def list_payout_batches(principal: Principal = Depends(require_finance)):
+def list_payout_batches(principal: Principal = Depends(require_payout_manager)):
     """List all settlement payout batches for the company."""
     res = (
         db().table("payout_batches")
@@ -37,7 +38,7 @@ def list_payout_batches(principal: Principal = Depends(require_finance)):
 
 
 @router.get("/payout-batches/{batch_id}")
-def get_payout_batch(batch_id: str, principal: Principal = Depends(require_finance)):
+def get_payout_batch(batch_id: str, principal: Principal = Depends(require_payout_manager)):
     """Fetch batch details and associated payout claim items."""
     b_res = db().table("payout_batches").select("*").eq("id", batch_id).limit(1).execute()
     rows = b_res.data or []
@@ -54,7 +55,7 @@ def get_payout_batch(batch_id: str, principal: Principal = Depends(require_finan
 @router.post("/payout-batches")
 def prepare_payout_batch(
     claim_ids: List[str] = Body(..., embed=True),
-    principal: Principal = Depends(require_finance),
+    principal: Principal = Depends(require_payout_manager),
 ):
     """Maker Step: Prepare a settlement batch from approved claims."""
     if not claim_ids:
@@ -134,7 +135,7 @@ def prepare_payout_batch(
 @router.post("/payout-batches/{batch_id}/release")
 def release_payout_batch(
     batch_id: str,
-    principal: Principal = Depends(require_finance),
+    principal: Principal = Depends(require_payout_manager),
 ):
     """Checker Step: Authorize and release payout batch; generates bank bulk transfer file.
     
@@ -178,7 +179,7 @@ def release_payout_batch(
 @router.get("/payout-batches/{batch_id}/export")
 def export_bank_bulk_file(
     batch_id: str,
-    principal: Principal = Depends(require_finance),
+    principal: Principal = Depends(require_payout_manager),
 ):
     """Download Indian banking NEFT/RTGS standard bulk payment CSV file."""
     b_res = db().table("payout_batches").select("*").eq("id", batch_id).limit(1).execute()
@@ -190,6 +191,25 @@ def export_bank_bulk_file(
     p_res = db().table("payouts").select("*, claims(employee_name, employee_id, id)").eq("batch_id", batch_id).execute()
     payout_items = p_res.data or []
 
+    # Load employee payout details from profiles so bank exports use real account/UPI info
+    emp_ids = list({
+        str((p.get("claims") or {}).get("employee_id"))
+        for p in payout_items
+        if (p.get("claims") or {}).get("employee_id")
+    })
+    profiles_by_id: Dict[str, Dict[str, Any]] = {}
+    if emp_ids:
+        try:
+            prof_res = (
+                db().table("profiles")
+                .select("id,full_name,bank_account_holder,bank_account_number,bank_ifsc,upi_id")
+                .in_("id", emp_ids)
+                .execute()
+            )
+            profiles_by_id = {str(r["id"]): r for r in (prof_res.data or []) if r.get("id")}
+        except Exception:
+            logger.warning("Could not load employee payout profiles for batch %s", batch_id, exc_info=True)
+
     # Generate CSV in-memory
     output = io.StringIO()
     writer = csv.writer(output)
@@ -199,21 +219,29 @@ def export_bank_bulk_file(
         "Amount INR",
         "Account Number",
         "IFSC Code",
+        "UPI ID",
         "Client Reference (Claim ID)",
         "Remarks",
     ])
 
     for p in payout_items:
         claim_info = p.get("claims") or {}
-        emp_name = claim_info.get("employee_name") or "Employee"
+        emp_id = str(claim_info.get("employee_id") or "")
+        prof = profiles_by_id.get(emp_id, {})
+        emp_name = prof.get("bank_account_holder") or claim_info.get("employee_name") or prof.get("full_name") or "Employee"
+        acc_num = prof.get("bank_account_number") or ""
+        ifsc = prof.get("bank_ifsc") or ""
+        upi = prof.get("upi_id") or ""
+        mode = "NEFT" if acc_num and ifsc else ("UPI" if upi else "NEFT")
         cid = p.get("claim_id")
-        amt = p.get("amount_inr")
+        amt = float(p.get("amount_inr") or 0)
         writer.writerow([
-            "NEFT",
+            mode,
             emp_name,
             f"{amt:.2f}",
-            "•••• •••• •••• 4521", # Masked placeholder until payroll integration
-            "HDFC0000060",
+            acc_num or "Not on file",
+            ifsc or "Not on file",
+            upi or "—",
             cid,
             f"Audixa Reimbursement {batch.get('batch_number')}",
         ])
@@ -231,7 +259,7 @@ def export_bank_bulk_file(
 def reconcile_payout_batch(
     batch_id: str,
     settlements: List[Dict[str, Any]] = Body(..., embed=True),
-    principal: Principal = Depends(require_finance),
+    principal: Principal = Depends(require_payout_manager),
 ):
     """Reconcile bank settlement response, record UTRs, and transition claims to Paid (§4 Step 7).
     
@@ -310,7 +338,7 @@ def reconcile_payout_batch(
 @router.get("/analytics/itc-register")
 def get_itc_tax_register(
     month: Optional[str] = None,
-    principal: Principal = Depends(require_finance),
+    principal: Principal = Depends(require_payout_manager),
 ):
     """Retrieve monthly Input Tax Credit (ITC) tax recovery register for finance/tax team."""
     res = (
@@ -360,3 +388,76 @@ def get_itc_tax_register(
         },
         "invoices": register_rows,
     }
+
+
+@router.get("/analytics/accounting-export.csv")
+def export_accounting_journal_csv(principal: Principal = Depends(require_payout_manager)):
+    """Export ERP/accounting-ready expense & GST journal CSV for Finance."""
+    rows = (
+        db().table("expenses")
+        .select(
+            "id,claim_id,employee_name,vendor_name,merchant_name,expense_type,category,"
+            "gl_code,cost_center,transaction_date,date,currency,amount,amount_base,"
+            "base_currency,status,invoice_number,gst,created_at"
+        )
+        .eq("company_id", principal.company_id)
+        .order("created_at", desc=True)
+        .execute()
+        .data or []
+    )
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Transaction Date",
+        "Expense ID",
+        "Claim ID",
+        "Employee",
+        "Vendor",
+        "Category",
+        "GL Code",
+        "Cost Center",
+        "Currency",
+        "Original Amount",
+        "Base Currency",
+        "Base Amount",
+        "CGST",
+        "SGST",
+        "IGST",
+        "ITC Eligible",
+        "Supplier GSTIN",
+        "Invoice Number",
+        "Status",
+    ])
+
+    for e in rows:
+        gst = e.get("gst") or {}
+        cat = e.get("expense_type") or e.get("category") or "Other"
+        writer.writerow([
+            e.get("transaction_date") or e.get("date") or str(e.get("created_at") or "")[:10],
+            e.get("id"),
+            e.get("claim_id") or "",
+            e.get("employee_name") or "",
+            e.get("vendor_name") or e.get("merchant_name") or "",
+            cat,
+            resolve_gl_code(cat, e.get("gl_code")),
+            e.get("cost_center") or "",
+            e.get("currency") or "",
+            e.get("amount") or 0,
+            e.get("base_currency") or "",
+            e.get("amount_base") if e.get("amount_base") is not None else "",
+            gst.get("cgst", 0),
+            gst.get("sgst", 0),
+            gst.get("igst", 0),
+            "Yes" if gst.get("itc_eligible") else "No",
+            gst.get("supplier_gstin") or "",
+            gst.get("invoice_number") or e.get("invoice_number") or "",
+            e.get("status") or "",
+        ])
+
+    filename = f"audixa_accounting_{principal.company_id}_{datetime.utcnow().date().isoformat()}.csv"
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

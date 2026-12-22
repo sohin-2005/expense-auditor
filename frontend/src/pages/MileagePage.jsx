@@ -1,9 +1,10 @@
 import { useState, useEffect } from "react"
 import axios from "axios"
-import { Car, MapPin, Calculator, CheckCircle2, Map as MapIcon, Sparkles, AlertTriangle, Settings2 } from "lucide-react"
+import { Car, MapPin, Map as MapIcon, Sparkles, AlertTriangle } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
-import { Card, PageHeader, Button, EmptyState, Notice, Input, Select } from "../components/ui"
+import { toast } from "../lib/toast"
+import { Card, PageHeader, Button, EmptyState, Input, Select } from "../components/ui"
 import MileageMapPicker from "../components/MileageMapPicker"
 
 // Mileage is the one claim with nothing to photograph. The amount is
@@ -68,10 +69,10 @@ export default function MileagePage({ profile, capabilities = {}, setPage }) {
       const res = await axios.post(`${API}/finance/quick-setup-mileage`, { preset: presetKey }, {
         headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
       })
-      setFlash(`Applied standard ${res.data?.label || presetKey} rates! You can now claim your journey.`)
+      toast.success(`Applied ${res.data?.label || presetKey} rates`)
       await loadRate(unit)
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not apply quick preset rate.")
+      toast.error(e.response?.data?.detail || "Could not apply quick preset rate.")
     }
     setApplyingPreset(false)
   }
@@ -97,9 +98,10 @@ export default function MileagePage({ profile, capabilities = {}, setPage }) {
         headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
       })
       setSaved(r.data)
+      toast.success("Mileage journey saved")
       setForm(f => ({ ...f, distance: "", from_location: "", to_location: "", business_purpose: "" }))
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not save that journey.")
+      toast.error(e.response?.data?.detail || "Could not save that journey.")
     }
     setSaving(false)
   }
@@ -112,18 +114,6 @@ export default function MileagePage({ profile, capabilities = {}, setPage }) {
         title="Mileage"
         subtitle="Claim a journey in your own vehicle. Use the interactive map to calculate actual road distance or enter manually — reimbursed at your company's rate."
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
-
-      {saved && (
-        <Notice tone="good">
-          <strong>Journey saved.</strong>{" "}
-          {money(saved.computed.amount, saved.computed.currency)} added to your
-          unfiled expenses.{" "}
-          <button onClick={() => setPage?.("expenses")} style={linkBtn}>View it</button>
-        </Notice>
-      )}
 
       {/* When no rate is configured for the company */}
       {!loadingRate && !rate?.available && (
@@ -302,35 +292,9 @@ export default function MileagePage({ profile, capabilities = {}, setPage }) {
           {saving ? "Saving…" : "Add mileage claim"}
         </Button>
       </Card>
-
-      <div style={{ marginTop: S.lg }}>
-        <Card title="How this is calculated">
-          <div style={{ display: "grid", gap: S.md }}>
-            <Row icon={<Calculator size={15} strokeWidth={1.8} color={THEME.accent} />}
-                 title="Arithmetic, not judgement"
-                 body="Distance times your company's published rate. No AI model is involved, so the figure is exact, instant, and identical every time." />
-            <Row icon={<MapPin size={15} strokeWidth={1.8} color={THEME.blue} />}
-                 title="The route is recorded"
-                 body="From and to are stored with the claim, so an approver can see what the journey was for without asking." />
-            <Row icon={<CheckCircle2 size={15} strokeWidth={1.8} color={THEME.green} />}
-                 title="Approved on submission"
-                 body="The rate is the rule, so there is nothing to audit at line level. Policy limits on total mileage are applied when the claim is reviewed." />
-          </div>
-        </Card>
-      </div>
     </div>
   )
 }
-
-const Row = ({ icon, title, body }) => (
-  <div style={{ display: "flex", gap: S.md, alignItems: "flex-start" }}>
-    <span style={{ marginTop: 2, flexShrink: 0 }}>{icon}</span>
-    <div>
-      <div style={{ ...T.body, fontWeight: 650, color: THEME.textPrimary }}>{title}</div>
-      <div style={{ ...T.small, color: THEME.textSecond, lineHeight: 1.6 }}>{body}</div>
-    </div>
-  </div>
-)
 
 const linkBtn = {
   background: "none", border: "none", padding: 0, cursor: "pointer",

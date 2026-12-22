@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 
 logger = logging.getLogger(__name__)
 
-VALID_ROLES = {"employee", "manager", "finance", "admin"}
+VALID_ROLES = {"employee", "manager", "finance", "cfo", "admin"}
 
 ROLE_SYNONYMS = {
     "emp": "employee",
@@ -28,6 +28,11 @@ ROLE_SYNONYMS = {
     "fin": "finance",
     "accountant": "finance",
     "accounts": "finance",
+    "executive": "cfo",
+    "vp_finance": "cfo",
+    "head_of_finance": "cfo",
+    "controller": "cfo",
+    "director": "cfo",
     "administrator": "admin",
     "superadmin": "admin",
 }

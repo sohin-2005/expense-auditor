@@ -125,16 +125,6 @@ function PolicyPage({ session, profile, capabilities = {} }) {
       )}
 
       <PolicyAskCard profile={profile} />
-
-      <div style={{ padding: "14px 16px", background: THEME.surfaceAlt, borderRadius: 8, border: `1px solid ${THEME.border}` }}>
-        <div style={{ fontWeight: 700, color: THEME.textPrimary, marginBottom: 6, fontSize: 13 }}>How it works</div>
-        <div style={{ fontSize: 12, color: THEME.textSecond, lineHeight: 1.7 }}>
-          1. Upload your Travel & Expense Policy PDF<br />
-          2. AI extracts and indexes all policy rules<br />
-          3. Every new expense is automatically checked against these rules<br />
-          4. AI cites the exact rule when approving, flagging, or rejecting claims
-        </div>
-      </div>
     </div>
   )
 }

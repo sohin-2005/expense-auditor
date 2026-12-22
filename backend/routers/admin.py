@@ -8,6 +8,7 @@ import config
 from db import db, fetch_all_rows
 from deps import (ADMIN_ROLE, ALL_ROLES, Principal, invalidate_profile,
                   load_profile, require_admin, require_policy_editor)
+from domain.money import get_company_currency
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ def list_users(principal: Principal = Depends(require_admin)):
     def _page():
         return (
             db().table("profiles")
-            .select("id,full_name,role,company_id,department,employee_id_code,job_title")
+            .select("id,full_name,role,company_id,department,employee_id_code,job_title,manager_id")
             .eq("company_id", principal.company_id)
             .order("full_name")
         )
@@ -103,9 +104,11 @@ def list_users(principal: Principal = Depends(require_admin)):
     except Exception:
         logger.debug("could not load per-user claims count", exc_info=True)
 
+    names_by_id = {str(u.get("id")): u.get("full_name") for u in users if u.get("id")}
     out = []
     for u in users:
         uid = str(u.get("id"))
+        mid = str(u["manager_id"]) if u.get("manager_id") else None
         stat = counts.get(uid, {})
         out.append({
             "id": u.get("id"),
@@ -115,6 +118,8 @@ def list_users(principal: Principal = Depends(require_admin)):
             "department": u.get("department"),
             "employee_id_code": u.get("employee_id_code"),
             "job_title": u.get("job_title"),
+            "manager_id": mid,
+            "manager_name": names_by_id.get(mid) if mid else None,
             "claims": stat.get("claims", 0),
             "expenses": stat.get("expenses", 0),
             "flagged": stat.get("flagged", 0),
@@ -301,11 +306,12 @@ def list_fx_rates(principal: Principal = Depends(require_policy_editor)):
     with no rate is excluded from every total and reported as unconverted,
     which is easy to miss until someone asks why the numbers look low.
     """
+    company_base = get_company_currency(principal.company_id)
     try:
         rates = (
             db().table("fx_rates")
             .select("currency,rate_to_base,rate_date,source")
-            .eq("base_currency", config.BASE_CURRENCY)
+            .eq("base_currency", company_base)
             .order("rate_date", desc=True)
             .limit(500).execute().data or []
         )
@@ -338,7 +344,7 @@ def list_fx_rates(principal: Principal = Depends(require_policy_editor)):
         logger.warning("could not compute unconverted currencies", exc_info=True)
 
     return {
-        "base_currency": config.BASE_CURRENCY,
+        "base_currency": company_base,
         "rates": sorted(latest.values(), key=lambda r: r.get("currency") or ""),
         "missing": sorted(missing.values(), key=lambda m: -m["count"]),
     }
@@ -357,10 +363,11 @@ def upsert_fx_rate(
     transaction date", so adding a rate today does not restate expenses that
     already converted at an older one.
     """
+    company_base = get_company_currency(principal.company_id)
     code = str(currency or "").strip().upper()
     if not code or len(code) > 8:
         raise HTTPException(status_code=400, detail="Currency code is required.")
-    if code == config.BASE_CURRENCY:
+    if code == company_base:
         raise HTTPException(
             status_code=400,
             detail=f"{code} is the base currency and always converts at 1.0.")
@@ -375,7 +382,7 @@ def upsert_fx_rate(
 
     try:
         db().table("fx_rates").upsert({
-            "base_currency": config.BASE_CURRENCY,
+            "base_currency": company_base,
             "currency": code,
             "rate_date": when,
             "rate_to_base": rate,
@@ -391,5 +398,5 @@ def upsert_fx_rate(
     config._fx_cache._data.clear()
 
     logger.info("fx rate set %s->%s %s on %s by %s",
-                code, config.BASE_CURRENCY, rate, when, principal.id)
+                code, company_base, rate, when, principal.id)
     return {"success": True, "currency": code, "rate_to_base": rate, "rate_date": when}

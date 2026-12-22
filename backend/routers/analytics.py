@@ -1,9 +1,10 @@
 import logging
 from fastapi import APIRouter, Depends, HTTPException
 import config
-from config import BASE_CURRENCY
 from db import db, fetch_all_rows
 from deps import Principal, get_principal, require_finance
+from domain.allowances import compute_allowance_status
+from domain.money import get_company_currency
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,16 @@ def analytics_summary(scope: str = "my", principal: Principal = Depends(get_prin
         **(summary.get("status_amounts") or {}),
     }
 
+    base_currency = get_company_currency(principal.company_id)
+    allowances = []
+    try:
+        allowances = compute_allowance_status(
+            principal.company_id,
+            None if company_wide else principal.id,
+        )
+    except Exception:
+        allowances = []
+
     return {
         # Say which scope was actually applied. The client asks for one and
         # the server decides, so the UI must label what it got rather than
@@ -69,7 +80,8 @@ def analytics_summary(scope: str = "my", principal: Principal = Depends(get_prin
         # reports what could not be converted instead of folding it in at an
         # implied 1:1, which is what made a Rs.5,000 taxi and a $5,000 flight
         # count equally.
-        "base_currency": BASE_CURRENCY,
+        "base_currency": base_currency,
+        "allowance_status": allowances,
         "unconverted": summary.get("unconverted") or {
             "count": 0, "original_amount": 0, "currencies": []},
         "total_expenses": summary.get("total_expenses", 0),
@@ -113,7 +125,7 @@ def finance_overview(principal: Principal = Depends(require_finance)):
     for c in claims:
         status = str(c.get("status") or "Draft")
         totals[status] = totals.get(status, 0) + 1
-        if status in ("Pending Approval", "Submitted"):
+        if status in ("Pending Approval", "Submitted", "PendingFinance"):
             pending.append(c)
             awaiting_value += float(c.get("total_amount") or 0)
         elif status == "Flagged":
@@ -165,7 +177,7 @@ def finance_overview(principal: Principal = Depends(require_finance)):
         logger.info("policy version lookup failed", exc_info=True)
 
     return {
-        "base_currency": config.BASE_CURRENCY,
+        "base_currency": get_company_currency(principal.company_id),
         "awaiting_decision": len(pending),
         "awaiting_value": round(awaiting_value, 2),
         "flagged_claims": len(flagged),
@@ -176,4 +188,131 @@ def finance_overview(principal: Principal = Depends(require_finance)):
         "unverified_citations": unverified,
         "policy": policy_version,
         "retrieval_mode": config.POLICY_RETRIEVAL_MODE,
+    }
+
+
+@router.get("/manager/overview")
+def manager_overview(principal: Principal = Depends(require_finance)):
+    """Team & executive overview for Managers and CFOs.
+
+    Managers see their direct reports (or company employees if unassigned)
+    and claims pending manager verification. CFOs see executive/PendingCFO
+    claims submitted by Managers and Finance team members plus org breakdown.
+    """
+    base_currency = get_company_currency(principal.company_id)
+
+    try:
+        prof_rows = (
+            db().table("profiles")
+            .select("id,full_name,role,department,manager_id")
+            .eq("company_id", principal.company_id)
+            .execute()
+            .data or []
+        )
+    except Exception:
+        logger.exception("manager overview profiles lookup failed")
+        raise HTTPException(status_code=503, detail="Could not load team directory.")
+
+    try:
+        def _claims():
+            return (
+                db().table("claims")
+                .select("id,report_name,employee_name,employee_id,status,total_amount,"
+                        "risk_score,risk_band,current_lane,created_at,submitted_at")
+                .eq("company_id", principal.company_id)
+            )
+        claims = fetch_all_rows(_claims)
+    except Exception:
+        logger.exception("manager overview claims lookup failed")
+        raise HTTPException(status_code=503, detail="Could not load team claims.")
+
+    profiles_by_id = {str(p["id"]): p for p in prof_rows if p.get("id")}
+    direct_reports = [
+        p for p in prof_rows
+        if p.get("id") and str(p["id"]) != principal.id and str(p.get("manager_id") or "") == principal.id
+    ]
+    scoped_to_reports = bool(principal.role == "manager" and direct_reports)
+
+    if principal.role == "cfo":
+        roster_scope = [
+            p for p in prof_rows
+            if p.get("id") and str(p["id"]) != principal.id
+            and str(p.get("role") or "employee").lower() in ("manager", "finance", "employee")
+        ]
+        pending_statuses = {"PendingCFO"}
+    elif scoped_to_reports:
+        roster_scope = direct_reports
+        pending_statuses = {"PendingManager", "Pending Approval"}
+    else:
+        roster_scope = [
+            p for p in prof_rows
+            if p.get("id") and str(p["id"]) != principal.id
+            and str(p.get("role") or "employee").lower() == "employee"
+        ]
+        pending_statuses = {"PendingManager", "Pending Approval"}
+
+    scope_ids = {str(p["id"]) for p in roster_scope}
+
+    pending_claims = []
+    flagged_claims = []
+    stats_by_emp = {}
+
+    for c in claims:
+        emp_id = str(c.get("employee_id") or "")
+        if emp_id == principal.id:
+            continue
+        if scoped_to_reports and emp_id not in scope_ids:
+            continue
+
+        status = str(c.get("status") or "")
+        amt = float(c.get("total_amount") or 0)
+        slot = stats_by_emp.setdefault(emp_id, {"claims": 0, "pending": 0, "flagged": 0, "spend": 0.0})
+        slot["claims"] += 1
+        slot["spend"] += amt
+
+        if status in pending_statuses:
+            slot["pending"] += 1
+            emp_prof = profiles_by_id.get(emp_id, {})
+            pending_claims.append({
+                **c,
+                "submitter_role": str(emp_prof.get("role") or "employee").lower(),
+                "department": emp_prof.get("department") or "General",
+            })
+        elif status in ("Flagged", "NeedsInfo", "Returned", "PendingFinance") or int(c.get("risk_score") or 0) >= 60:
+            slot["flagged"] += 1
+            flagged_claims.append(c)
+
+    pending_claims.sort(key=lambda r: str(r.get("submitted_at") or r.get("created_at") or ""))
+    flagged_claims.sort(key=lambda r: str(r.get("submitted_at") or r.get("created_at") or ""), reverse=True)
+
+    team_members = []
+    for p in roster_scope:
+        pid = str(p["id"])
+        st = stats_by_emp.get(pid, {"claims": 0, "pending": 0, "flagged": 0, "spend": 0.0})
+        team_members.append({
+            "id": pid,
+            "full_name": p.get("full_name") or "Unknown",
+            "role": str(p.get("role") or "employee").lower(),
+            "department": p.get("department") or "General",
+            "claims": st["claims"],
+            "pending": st["pending"],
+            "flagged": st["flagged"],
+            "spend": round(st["spend"], 2),
+        })
+    team_members.sort(key=lambda m: (m["pending"], m["spend"]), reverse=True)
+
+    return {
+        "role": principal.role,
+        "base_currency": base_currency,
+        "scoped_to_reports": scoped_to_reports,
+        "summary": {
+            "pending_count": len(pending_claims),
+            "pending_value": round(sum(float(c.get("total_amount") or 0) for c in pending_claims), 2),
+            "team_members_count": len(team_members),
+            "team_total_spend": round(sum(m["spend"] for m in team_members), 2),
+            "flagged_count": len(flagged_claims),
+        },
+        "pending_claims": pending_claims[:20],
+        "flagged_claims": flagged_claims[:10],
+        "team_members": team_members[:20],
     }

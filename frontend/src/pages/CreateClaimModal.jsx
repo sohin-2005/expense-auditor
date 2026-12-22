@@ -382,7 +382,7 @@ function CreateClaimModal({ profile, onClose, onCreate, isMobile = false }) {
                         {[
                           ["Merchant", scanResult.merchant_name || "—"],
                           ["Date", scanResult.date || "—"],
-                          ["Amount", `${scanResult.currency || "USD"} ${scanResult.amount || "0"}`],
+                          ["Amount", `${scanResult.currency || profile?.company_currency || ""} ${scanResult.amount || "0"}`.trim()],
                           ["Category", scanResult.category || "—"],
                           ["Purpose", scanResult.business_purpose || purpose || "—"],
                         ].map(([k, v]) => (
@@ -407,7 +407,7 @@ function CreateClaimModal({ profile, onClose, onCreate, isMobile = false }) {
                           {(scanResult.line_items || scanResult.audit?.line_items).map((it, idx) => (
                             <div key={idx} style={{ display: "flex", justifyContent: "space-between", padding: "2px 0", color: it.is_alcohol ? "#b91c1c" : "#4b5563" }}>
                               <span>{it.is_alcohol ? "🍷 " : ""}{it.description}</span>
-                              <span style={{ fontWeight: 600 }}>{it.amount != null ? `${scanResult.currency || "USD"} ${it.amount}` : ""}</span>
+                              <span style={{ fontWeight: 600 }}>{it.amount != null ? `${scanResult.currency || profile?.company_currency || ""} ${it.amount}`.trim() : ""}</span>
                             </div>
                           ))}
                         </div>

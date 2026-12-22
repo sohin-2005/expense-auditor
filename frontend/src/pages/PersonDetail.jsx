@@ -6,6 +6,7 @@ import {
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money, roleStyle } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import { formatClaimDate, normalizeStatus } from "../lib/format"
 import {
   Button, TableWrap, Th, Td, EmptyState, RoleBadge, Notice, StatusBadge, Select,
@@ -20,6 +21,7 @@ export default function PersonDetail({ userId, people = [], onClose, onChanged }
   const [confirming, setConfirming] = useState(false)
   const [transferTo, setTransferTo] = useState("")
   const [removing, setRemoving] = useState(false)
+  const [savingManager, setSavingManager] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -62,10 +64,36 @@ export default function PersonDetail({ userId, people = [], onClose, onChanged }
     }
   }
 
+  const saveManager = async (managerId) => {
+    setSavingManager(true); setError("")
+    try {
+      await axios.post(
+        `${API}/admin/users/${userId}/manager`,
+        { manager_id: managerId || null },
+        { headers: { Authorization: `Bearer ${await getToken()}` }, timeout: API_TIMEOUT_MS }
+      )
+      const mgrObj = people.find(p => String(p.id) === String(managerId))
+      setData(prev => prev ? ({
+        ...prev,
+        user: {
+          ...prev.user,
+          manager_id: managerId || null,
+          manager_name: mgrObj?.full_name || null,
+        }
+      }) : prev)
+      toast.success("Reporting manager updated")
+      onChanged?.("Reporting manager updated")
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Could not update reporting manager.")
+    }
+    setSavingManager(false)
+  }
+
   const u = data?.user
   const a = data?.activity
   const base = data?.base_currency || ""
   const others = people.filter(p => p.id !== userId)
+  const possibleManagers = others.filter(p => ["manager", "finance", "cfo"].includes(String(p.role || "").toLowerCase()))
 
   return (
     <div
@@ -124,6 +152,21 @@ export default function PersonDetail({ userId, people = [], onClose, onChanged }
                       value={`${u.company_name || u.company_id} (${u.company_id})`} />
                 <Line Icon={Clock} label="Last activity"
                       value={a?.last_active ? String(a.last_active).slice(0, 10) : "Never"} />
+                <div style={{ marginTop: S.md }}>
+                  <Select
+                    label="Reporting Approver (Manager / CFO)"
+                    value={u.manager_id || ""}
+                    disabled={savingManager}
+                    onChange={(e) => saveManager(e.target.value)}
+                  >
+                    <option value="">Unassigned (any approver)</option>
+                    {possibleManagers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.full_name || m.email} ({roleStyle(m.role).label})
+                      </option>
+                    ))}
+                  </Select>
+                </div>
               </Section>
 
               {/* ── activity ── */}

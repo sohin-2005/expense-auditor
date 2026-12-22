@@ -48,7 +48,7 @@ def parse_amount_value(raw):
         return None
 
 
-def infer_currency_code(raw_currency, raw_amount):
+def infer_currency_code(raw_currency, raw_amount, default_currency: str | None = None):
     if raw_currency and str(raw_currency).strip():
         return str(raw_currency).strip().upper()
 
@@ -73,11 +73,64 @@ def infer_currency_code(raw_currency, raw_amount):
         if symbol in text.upper():
             return code
 
-    return "USD"
+    return (str(default_currency or "").strip().upper()) or "USD"
 
 
-def lookup_fx_rate(currency: str | None, on_date: str | None):
-    """Rate converting `currency` into BASE_CURRENCY on a given date.
+def get_company_currency(company_id: str | None) -> str:
+    """Return the configured currency for `company_id`, falling back to BASE_CURRENCY."""
+    cid = str(company_id or "").strip()
+    if not cid:
+        return BASE_CURRENCY
+
+    cache_key = ("company_currency", cid)
+    cached = _fx_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        res = (
+            db().table("companies")
+            .select("currency")
+            .eq("id", cid)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if rows and rows[0].get("currency"):
+            code = str(rows[0]["currency"]).strip().upper()
+            _fx_cache.set(cache_key, code)
+            return code
+    except Exception:
+        logger.debug("company currency lookup fallback for %s", cid, exc_info=True)
+
+    return BASE_CURRENCY
+
+
+def invalidate_company_currency(company_id: str | None) -> None:
+    cid = str(company_id or "").strip()
+    if cid:
+        _fx_cache.invalidate(("company_currency", cid))
+
+
+def _query_fx_rate(base: str, code: str, eff_date: str):
+    res = (
+        db().table("fx_rates")
+        .select("rate_to_base,rate_date")
+        .eq("base_currency", base)
+        .eq("currency", code)
+        .lte("rate_date", eff_date)
+        .order("rate_date", desc=True)
+        .limit(1)
+        .execute()
+    )
+    rows = res.data or []
+    if not rows:
+        return None, None
+    return float(rows[0]["rate_to_base"]), rows[0].get("rate_date")
+
+
+def lookup_fx_rate(currency: str | None, on_date: str | None, target_currency: str | None = None):
+    """Rate converting `currency` into `target_currency` (or BASE_CURRENCY) on a given date.
 
     Returns (rate, rate_date) or (None, None) when no rate is on file. None
     is a real answer here, not a failure to be papered over: an expense in a
@@ -88,6 +141,8 @@ def lookup_fx_rate(currency: str | None, on_date: str | None):
     if not code:
         return None, None
 
+    target_base = str(target_currency or BASE_CURRENCY).strip().upper() or BASE_CURRENCY
+
     eff_date = None
     m = re.match(r"^(\d{4}-\d{2}-\d{2})", str(on_date or ""))
     if m:
@@ -95,58 +150,55 @@ def lookup_fx_rate(currency: str | None, on_date: str | None):
     if not eff_date:
         eff_date = datetime.utcnow().date().isoformat()
 
-    if code == BASE_CURRENCY:
+    if code == target_base:
         return 1.0, eff_date
 
-    cache_key = (code, eff_date)
+    cache_key = (target_base, code, eff_date)
     cached = _fx_cache.get(cache_key)
     if cached is not None:
         return cached
 
     try:
-        res = (
-            db().table("fx_rates")
-            .select("rate_to_base,rate_date")
-            .eq("base_currency", BASE_CURRENCY)
-            .eq("currency", code)
-            .lte("rate_date", eff_date)
-            .order("rate_date", desc=True)
-            .limit(1)
-            .execute()
-        )
-        rows = res.data or []
+        rate, rate_date = _query_fx_rate(target_base, code, eff_date)
+        if rate is None and target_base != "USD":
+            usd_per_code, code_date = (1.0, eff_date) if code == "USD" else _query_fx_rate("USD", code, eff_date)
+            usd_per_target, target_date = _query_fx_rate("USD", target_base, eff_date)
+            if usd_per_code is not None and usd_per_target and usd_per_target > 0:
+                rate = round(usd_per_code / usd_per_target, 6)
+                rate_date = code_date or target_date
     except HTTPException:
         raise
     except Exception:
-        logger.exception("fx rate lookup failed for %s on %s", code, eff_date)
+        logger.exception("fx rate lookup failed for %s->%s on %s", code, target_base, eff_date)
         return None, None
 
-    if not rows:
+    if rate is None:
         logger.warning(
             "no %s->%s rate on or before %s; expense will be excluded from "
             "base-currency totals until one is added to fx_rates",
-            code, BASE_CURRENCY, eff_date,
+            code, target_base, eff_date,
         )
         result = (None, None)
     else:
-        result = (float(rows[0]["rate_to_base"]), rows[0].get("rate_date"))
+        result = (rate, rate_date)
 
     _fx_cache.set(cache_key, result)
     return result
 
 
-def apply_fx(expense: dict) -> dict:
+def apply_fx(expense: dict, target_currency: str | None = None) -> dict:
     """Attach base-currency fields to an expense before it is inserted.
 
-    The rate is locked in at write time rather than looked up on read, so a
-    later rate correction cannot silently restate a reimbursement that has
-    already been decided.
+    Uses the company's configured currency (when company_id resolves) rather than
+    forcing USD globally, locking the rate at write time so historical figures stay stable.
     """
+    target_base = str(target_currency or get_company_currency(expense.get("company_id"))).strip().upper()
     rate, rate_date = lookup_fx_rate(
         expense.get("currency"),
         expense.get("transaction_date") or expense.get("date"),
+        target_currency=target_base,
     )
-    expense["base_currency"] = BASE_CURRENCY
+    expense["base_currency"] = target_base
     expense["fx_rate"] = rate
     expense["fx_date"] = rate_date
     amount = expense.get("amount")

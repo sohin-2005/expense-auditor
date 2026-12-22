@@ -132,3 +132,52 @@ def test_finance_payout_scheduling():
         actor_type="user",
     )
     assert allowed_fin
+
+
+def test_cfo_only_can_approve_pending_cfo():
+    from domain.state_machine import PENDING_CFO
+
+    claim = {
+        "id": "claim-mgr",
+        "employee_id": "mgr-1",
+        "company_id": "acme",
+        "status": PENDING_CFO,
+    }
+    for blocked_role in ("employee", "manager", "finance", "admin"):
+        ok, err = check_transition_permission(
+            claim=claim,
+            from_state=PENDING_CFO,
+            to_state=APPROVED,
+            actor_id=f"user-{blocked_role}",
+            actor_role=blocked_role,
+            actor_type="user",
+        )
+        assert not ok
+        assert "CFO" in (err or "")
+
+    ok_cfo, err_cfo = check_transition_permission(
+        claim=claim,
+        from_state=PENDING_CFO,
+        to_state=APPROVED,
+        actor_id="user-cfo",
+        actor_role="cfo",
+        actor_type="user",
+    )
+    assert ok_cfo and err_cfo is None
+
+
+def test_routing_matrix_escalates_manager_and_finance_to_cfo():
+    from domain.routing import route_claim_by_matrix
+    from domain.state_machine import PENDING_CFO, PENDING_FINANCE
+
+    fin_route = route_claim_by_matrix(500.0, "Low", submitter_role="finance", has_cfo_in_company=True)
+    assert fin_route["target_state"] == PENDING_CFO
+    assert fin_route["is_auto_approved"] is False
+
+    mgr_cfo_route = route_claim_by_matrix(500.0, "Low", submitter_role="manager", has_cfo_in_company=True)
+    assert mgr_cfo_route["target_state"] == PENDING_CFO
+    assert mgr_cfo_route["is_auto_approved"] is False
+
+    mgr_fin_route = route_claim_by_matrix(500.0, "Low", submitter_role="manager", has_cfo_in_company=False)
+    assert mgr_fin_route["target_state"] == PENDING_FINANCE
+    assert mgr_fin_route["is_auto_approved"] is False

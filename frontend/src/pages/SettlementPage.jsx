@@ -6,9 +6,10 @@ import {
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, Notice, Input
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, Input
 } from "../components/ui"
 
 export default function SettlementPage({ profile, capabilities = {} }) {
@@ -59,10 +60,10 @@ export default function SettlementPage({ profile, capabilities = {} }) {
       const token = await getToken()
       const headers = { Authorization: `Bearer ${token}` }
       const res = await axios.post(`${API}/payout-batches`, {}, { headers, timeout: API_TIMEOUT_MS })
-      setFlash(`Payout batch #${res.data.batch.id.slice(0, 8)} prepared with ${res.data.claims_count} claims (₹${res.data.total_inr.toLocaleString()}). Ready for Checker release.`)
+      toast.success(`Payout batch #${res.data.batch.id.slice(0, 8)} prepared`)
       await loadData()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not prepare payout batch.")
+      toast.error(e.response?.data?.detail || "Could not prepare payout batch.")
     }
     setActing("")
   }
@@ -75,10 +76,10 @@ export default function SettlementPage({ profile, capabilities = {} }) {
       const token = await getToken()
       const headers = { Authorization: `Bearer ${token}` }
       const res = await axios.post(`${API}/payout-batches/${batchId}/release`, {}, { headers, timeout: API_TIMEOUT_MS })
-      setFlash(`Batch released by checker! Bank export file generated: ${res.data.bank_file_name}`)
+      toast.success(`Batch released · ${res.data.bank_file_name}`)
       await loadData()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not release batch. Note: maker cannot check their own batch.")
+      toast.error(e.response?.data?.detail || "Could not release batch. Maker cannot check their own batch.")
     }
     setActing("")
   }
@@ -99,7 +100,7 @@ export default function SettlementPage({ profile, capabilities = {} }) {
       link.click()
       link.remove()
     } catch (e) {
-      setError("Failed to download bank transfer file.")
+      toast.error("Failed to download bank transfer file.")
     }
   }
 
@@ -116,21 +117,39 @@ export default function SettlementPage({ profile, capabilities = {} }) {
         { default_utr: utrInput.trim() || `UTR-${Date.now().toString().slice(-8)}` },
         { headers, timeout: API_TIMEOUT_MS }
       )
-      setFlash(`Batch reconciled! ${res.data.reconciled_count} claims marked as Paid with verified UTRs.`)
+      toast.success(`Batch reconciled · ${res.data.reconciled_count} claims marked Paid`)
       setSelectedBatch(null)
       setUtrInput("")
       await loadData()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not reconcile payout batch.")
+      toast.error(e.response?.data?.detail || "Could not reconcile payout batch.")
     }
     setReconciling(false)
   }
 
-  const totalDisbursed = batches
-    .filter(b => b.status === "reconciled")
-    .reduce((s, b) => s + Number(b.total_amount_inr || 0), 0)
-  const pendingRelease = batches.filter(b => b.status === "created").length
-  const totalItc = itcItems.reduce((s, item) => s + Number(item.tax_amount || 0), 0)
+  const handleExportAccounting = async () => {
+    setActing("export-accounting")
+    try {
+      const token = await getToken()
+      const res = await axios.get(`${API}/analytics/accounting-export.csv`, {
+        headers: { Authorization: `Bearer ${token}` },
+        responseType: "blob",
+        timeout: API_TIMEOUT_MS,
+      })
+      const url = window.URL.createObjectURL(new Blob([res.data]))
+      const link = document.createElement("a")
+      link.href = url
+      link.setAttribute("download", `audixa_accounting_${new Date().toISOString().slice(0, 10)}.csv`)
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.URL.revokeObjectURL(url)
+      toast.success("Accounting CSV exported")
+    } catch {
+      toast.error("Failed to export accounting CSV.")
+    }
+    setActing("")
+  }
 
   return (
     <div style={{ padding: `${S.xl}px ${S.xl}px`, maxWidth: 1160, margin: "0 auto" }}>
@@ -138,9 +157,13 @@ export default function SettlementPage({ profile, capabilities = {} }) {
         title="Payout Batches & Settlement"
         subtitle="Dual-authorization maker-checker disbursement pipeline, bank file exports (NEFT/RTGS), and Input Tax Credit (ITC) reconciliation."
         actions={
-          <div style={{ display: "flex", gap: S.sm }}>
+          <div style={{ display: "flex", gap: S.sm, flexWrap: "wrap" }}>
             <Button onClick={loadData} disabled={loading}>
               <RefreshCw size={14} strokeWidth={1.9} /> Refresh
+            </Button>
+            <Button onClick={handleExportAccounting} disabled={acting === "export-accounting" || loading}>
+              <Download size={14} strokeWidth={1.9} />
+              {acting === "export-accounting" ? "Exporting…" : "Accounting CSV"}
             </Button>
             <Button variant="primary" onClick={handleCreateBatch} disabled={acting === "create" || loading}>
               <Coins size={14} strokeWidth={2} />
@@ -149,35 +172,6 @@ export default function SettlementPage({ profile, capabilities = {} }) {
           </div>
         }
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
-
-      <StatRow>
-        <Stat
-          label="Total Payout Batches"
-          value={loading ? "—" : batches.length}
-          hint="All runs"
-        />
-        <Stat
-          label="Awaiting Checker Release"
-          value={loading ? "—" : pendingRelease}
-          hint="Maker-checker gate"
-          tone={pendingRelease ? THEME.amber : undefined}
-        />
-        <Stat
-          label="Reconciled Disbursed"
-          value={loading ? "—" : money(totalDisbursed)}
-          hint="Paid via bank transfer"
-          tone={THEME.green}
-        />
-        <Stat
-          label="Recoverable ITC (GST)"
-          value={loading ? "—" : money(totalItc)}
-          hint="Eligible tax credit"
-          tone={THEME.accent}
-        />
-      </StatRow>
 
       {/* Navigation Tabs */}
       <div style={{ display: "flex", gap: 10, marginBottom: S.lg, borderBottom: `1px solid ${THEME.border}`, paddingBottom: 8 }}>
@@ -236,7 +230,7 @@ export default function SettlementPage({ profile, capabilities = {} }) {
                   <tr>
                     <Th>Batch ID</Th>
                     <Th>Claims</Th>
-                    <Th align="right">Total (INR)</Th>
+                    <Th align="right">Total ({profile?.company_currency || "Base"})</Th>
                     <Th>Status</Th>
                     <Th>Prepared By (Maker)</Th>
                     <Th>Released By (Checker)</Th>
@@ -253,7 +247,7 @@ export default function SettlementPage({ profile, capabilities = {} }) {
                         </Td>
                         <Td>{b.claims_count || "—"}</Td>
                         <Td align="right" mono style={{ fontWeight: 700 }}>
-                          {money(b.total_amount_inr || 0)}
+                          {money(b.total_amount_inr || 0, profile?.company_currency)}
                         </Td>
                         <Td>
                           <span style={{
@@ -347,9 +341,9 @@ export default function SettlementPage({ profile, capabilities = {} }) {
                       <Td mono style={{ fontSize: 12 }}>{item.supplier_gstin || "—"}</Td>
                       <Td mono style={{ fontSize: 12 }}>{item.buyer_gstin || "—"}</Td>
                       <Td mono style={{ fontSize: 12 }}>{item.hsn_sac || "—"}</Td>
-                      <Td align="right" mono>{money(item.total_amount || 0)}</Td>
+                      <Td align="right" mono>{money(item.total_amount || 0, profile?.company_currency)}</Td>
                       <Td align="right" mono style={{ fontWeight: 700, color: THEME.green }}>
-                        {money(item.tax_amount || 0)}
+                        {money(item.tax_amount || 0, profile?.company_currency)}
                       </Td>
                       <Td style={{ fontSize: 11, color: THEME.textSecond }}>
                         CGST: ₹{item.tax_breakdown?.cgst || 0} | SGST: ₹{item.tax_breakdown?.sgst || 0} | IGST: ₹{item.tax_breakdown?.igst || 0}

@@ -7,9 +7,10 @@ import {
 import PersonDetail from "./PersonDetail"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money, roleStyle } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, RoleBadge, Notice,
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, RoleBadge,
 } from "../components/ui"
 
 // What each role can do, in the words of the person granting it. Shown next
@@ -18,8 +19,9 @@ import {
 // company's spend.
 const ROLE_HELP = {
   employee: "Submits their own expenses, claims and trips. Sees only their own data.",
-  manager: "Everything an employee does, plus approving other people's claims.",
-  finance: "Approves claims, owns the policy and the exchange rates, sees company-wide spend.",
+  manager: "Reviews and approves direct reports' claims. Can file personal claims (approved by CFO / Finance).",
+  finance: "Audits compliance exceptions, owns policy, FX & payouts. Personal claims require CFO approval.",
+  cfo: "Executive approver. Reviews and approves claims submitted by Managers and Finance team members.",
   admin: "Manages people, roles and company setup. Cannot approve spend.",
 }
 
@@ -109,7 +111,7 @@ export default function PeoplePage({ profile }) {
         timeout: API_TIMEOUT_MS * 2,
       })
       setUploadSuccess(res.data?.message || "Employees imported successfully!")
-      setFlash(res.data?.message || "Roster updated.")
+      toast.success(res.data?.message || "Roster updated")
       await load()
       setTimeout(() => {
         setShowUploadModal(false)
@@ -141,7 +143,7 @@ export default function PeoplePage({ profile }) {
         },
         { headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS }
       )
-      setFlash(res.data?.message || "Employee added.")
+      toast.success(res.data?.message || "Employee added")
       setShowAddModal(false)
       setInviteName(""); setInviteEmail(""); setInviteRole("employee"); setInviteDept(""); setInviteCode("")
       if (!res.data?.provisioned_now) setTab("invited")
@@ -161,10 +163,10 @@ export default function PeoplePage({ profile }) {
         headers: { Authorization: `Bearer ${token}` },
         timeout: API_TIMEOUT_MS,
       })
-      setFlash(`Removed ${email} from invited roster.`)
+      toast.success(`Removed ${email} from invited roster`)
       await load()
     } catch (err) {
-      setError(err.response?.data?.detail || "Could not remove roster entry.")
+      toast.error(err.response?.data?.detail || "Could not remove roster entry.")
     }
     setBusy("")
   }
@@ -176,10 +178,10 @@ export default function PeoplePage({ profile }) {
       await axios.post(`${API}/admin/users/${userId}/role`, { role }, {
         headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
       })
-      setFlash(`Role updated to ${roleStyle(role).label}.`)
+      toast.success(`Role updated to ${roleStyle(role).label}`)
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not change that role.")
+      toast.error(e.response?.data?.detail || "Could not change that role.")
     }
     setBusy("")
   }
@@ -229,33 +231,6 @@ export default function PeoplePage({ profile }) {
           </div>
         }
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
-
-      {approvers === 0 && !loading && (
-        <Notice tone="warn">
-          <strong>Nobody can approve claims.</strong> Submitted claims will sit in
-          the queue until at least one person holds the manager or finance role.
-        </Notice>
-      )}
-
-      <StatRow>
-        <Stat label="Active team" value={data?.total ?? "—"} hint="Signed in & verified" />
-        <Stat
-          label="Pending invites"
-          value={pendingRoster.length}
-          hint="Pre-approved via roster"
-          onClick={() => setTab("invited")}
-        />
-        <Stat
-          label="Approvers"
-          value={approvers || 0}
-          hint="Manager or finance"
-          tone={approvers ? THEME.textPrimary : THEME.amber}
-        />
-        <Stat label="Employees" value={byRole.employee || 0} hint="Submit expenses & claims" />
-      </StatRow>
 
       {/* Tabs + Search bar */}
       <div style={{
@@ -331,6 +306,7 @@ export default function PeoplePage({ profile }) {
                     <Th>Employee</Th>
                     <Th>Department / ID</Th>
                     <Th>Role</Th>
+                    <Th>Reports To</Th>
                     <Th align="right">Claims</Th>
                     <Th align="right">Expenses</Th>
                     <Th align="right">Flagged</Th>
@@ -368,6 +344,11 @@ export default function PeoplePage({ profile }) {
                         )}
                       </Td>
                       <Td><RoleBadge role={u.role} /></Td>
+                      <Td>
+                        <span style={{ fontSize: 12.5, color: u.manager_name ? THEME.textPrimary : THEME.textMuted }}>
+                          {u.manager_name || "Unassigned"}
+                        </span>
+                      </Td>
                       <Td align="right" mono>{u.claims ?? 0}</Td>
                       <Td align="right" mono>{u.expenses}</Td>
                       <Td align="right" mono style={{ color: u.flagged ? THEME.amber : THEME.textMuted }}>
@@ -471,7 +452,7 @@ export default function PeoplePage({ profile }) {
           userId={openId}
           people={data?.users || []}
           onClose={() => setOpenId(null)}
-          onChanged={(message) => { setFlash(message); load() }}
+          onChanged={(message) => { toast.success(message || "Employee updated"); load() }}
         />
       )}
 
@@ -548,6 +529,7 @@ export default function PeoplePage({ profile }) {
                     <option value="employee">Employee</option>
                     <option value="manager">Manager</option>
                     <option value="finance">Finance</option>
+                    <option value="cfo">CFO / Executive</option>
                     <option value="admin">Admin</option>
                   </select>
                 </div>

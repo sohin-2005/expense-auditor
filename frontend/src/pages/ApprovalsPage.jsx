@@ -2,25 +2,28 @@ import { useState, useEffect } from "react"
 import axios from "axios"
 import {
   CheckCircle2, XCircle, AlertTriangle, RefreshCw, ShieldCheck,
-  ChevronRight, Sparkles, CornerDownLeft, HelpCircle, UserCheck, ShieldAlert
+  ChevronRight, Sparkles, CornerDownLeft, HelpCircle, UserCheck, ShieldAlert, Receipt
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
+import { toast } from "../lib/toast"
 import { formatClaimDate, getClaimDisplayName, normalizeStatus } from "../lib/format"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, StatusBadge, Notice, Input,
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, StatusBadge, RoleBadge, Input,
 } from "../components/ui"
 
-export default function ApprovalsPage({ isMobile = false }) {
+export default function ApprovalsPage({ profile, isMobile = false }) {
   const [claims, setClaims] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [flash, setFlash] = useState("")
   const [selected, setSelected] = useState(null)
+  const [detailExpenses, setDetailExpenses] = useState([])
+  const [loadingExpenses, setLoadingExpenses] = useState(false)
   const [comment, setComment] = useState("")
   const [acting, setActing] = useState("")
-  const [laneFilter, setLaneFilter] = useState("all") // "all" | "manager" | "finance" | "sampled"
+  const [laneFilter, setLaneFilter] = useState("all") // "all" | "manager" | "finance" | "cfo" | "sampled"
 
   // Info Request dialog
   const [infoQuestion, setInfoQuestion] = useState("")
@@ -44,6 +47,47 @@ export default function ApprovalsPage({ isMobile = false }) {
 
   useEffect(() => { load(laneFilter) }, [laneFilter])
 
+  const toggleSelect = async (c) => {
+    if (selected?.id === c.id) {
+      setSelected(null)
+      setDetailExpenses([])
+      setComment("")
+      setAskingInfo(false)
+      return
+    }
+    setSelected(c)
+    setComment("")
+    setAskingInfo(false)
+    setLoadingExpenses(true)
+    setDetailExpenses([])
+    try {
+      const headers = { Authorization: `Bearer ${await getToken()}` }
+      const r = await axios.get(`${API}/claims/${c.id}`, { headers, timeout: API_TIMEOUT_MS })
+      setDetailExpenses(r.data?.expenses || [])
+    } catch {
+      setDetailExpenses([])
+    }
+    setLoadingExpenses(false)
+  }
+
+  const openReceipt = async (expenseId) => {
+    const tab = window.open("", "_blank", "noopener,noreferrer")
+    try {
+      const headers = { Authorization: `Bearer ${await getToken()}` }
+      const r = await axios.get(`${API}/receipts/${expenseId}`, { headers, timeout: API_TIMEOUT_MS })
+      if (tab) tab.location = r.data.url
+      else window.location.href = r.data.url
+    } catch (e) {
+      const detail = e.response?.data?.detail || "Receipt unavailable."
+      if (tab) {
+        tab.document.title = "Receipt unavailable"
+        tab.document.body.textContent = detail
+      } else {
+        toast.error(detail)
+      }
+    }
+  }
+
   const decide = async (claim, decision) => {
     setActing(claim.id)
     setError("")
@@ -52,19 +96,19 @@ export default function ApprovalsPage({ isMobile = false }) {
       await axios.post(`${API}/claims/${claim.id}/transition`,
         { to_state: decision, comment },
         { headers: { Authorization: `Bearer ${await getToken()}` }, timeout: API_TIMEOUT_MS })
-      setFlash(`${getClaimDisplayName(claim)} moved to ${decision}.`)
+      toast.success(`${getClaimDisplayName(claim)} moved to ${decision}.`)
       setSelected(null)
       setComment("")
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not record that decision.")
+      toast.error(e.response?.data?.detail || "Could not record that decision.")
     }
     setActing("")
   }
 
   const handleRequestInfo = async (claim) => {
     if (!infoQuestion.trim()) {
-      setError("Please specify the question or missing document.")
+      toast.error("Please specify the question or missing document.")
       return
     }
     setActing(claim.id)
@@ -74,13 +118,13 @@ export default function ApprovalsPage({ isMobile = false }) {
       await axios.post(`${API}/claims/${claim.id}/info-request`,
         { question: infoQuestion.trim() },
         { headers: { Authorization: `Bearer ${await getToken()}` }, timeout: API_TIMEOUT_MS })
-      setFlash(`Clarification requested. Claim placed in Needs Info.`)
+      toast.success("Clarification requested")
       setSelected(null)
       setAskingInfo(false)
       setInfoQuestion("")
       await load()
     } catch (e) {
-      setError(e.response?.data?.detail || "Could not request information.")
+      toast.error(e.response?.data?.detail || "Could not request information.")
     }
     setActing("")
   }
@@ -103,30 +147,14 @@ export default function ApprovalsPage({ isMobile = false }) {
         }
       />
 
-      {error && <Notice tone="bad">{error}</Notice>}
-      {flash && <Notice tone="good">{flash}</Notice>}
-
-      <StatRow>
-        <Stat label="Actionable Claims" value={loading ? "—" : claims.length}
-              hint="Waiting on human touch"
-              tone={claims.length ? THEME.blue : undefined} />
-        <Stat label="Total Value" value={loading ? "—" : money(value)}
-              hint="Pending approval" />
-        <Stat label="Manager Lane" value={loading ? "—" : managerClaims}
-              hint="Standard matrix"
-              tone={managerClaims ? THEME.amber : undefined} />
-        <Stat label="Finance Exceptions" value={loading ? "—" : financeClaims}
-              hint="High-risk / policy exceptions"
-              tone={financeClaims ? THEME.red : undefined} />
-      </StatRow>
-
       {/* Multi-lane filter tabs */}
       <div style={{ display: "flex", gap: 8, marginBottom: S.lg, flexWrap: "wrap" }}>
         {[
           { id: "all", label: `All Actionable (${claims.length})` },
-          { id: "manager", label: `Manager Lane` },
-          { id: "finance", label: `Finance Exceptions` },
-          { id: "sampled", label: `Post-Hoc Sample (10%)` },
+          { id: "manager", label: "Manager Lane" },
+          { id: "finance", label: "Finance Exceptions" },
+          { id: "cfo", label: "CFO / Executive Lane" },
+          { id: "sampled", label: "Post-Hoc Sample (10%)" },
         ].map(tab => (
           <button
             key={tab.id}
@@ -190,7 +218,14 @@ export default function ApprovalsPage({ isMobile = false }) {
                             </span>
                           )}
                         </Td>
-                        <Td>{c.employee_name || "—"}</Td>
+                        <Td>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span>{c.employee_name || "—"}</span>
+                            {c.submitter_role && c.submitter_role !== "employee" && (
+                              <RoleBadge role={c.submitter_role} />
+                            )}
+                          </div>
+                        </Td>
                         <Td>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span style={{
@@ -205,11 +240,10 @@ export default function ApprovalsPage({ isMobile = false }) {
                             </span>
                           </div>
                         </Td>
-                        <Td align="right" mono style={{ fontWeight: 600 }}>{money(c.total_amount)}</Td>
+                        <Td align="right" mono style={{ fontWeight: 600 }}>{money(c.total_amount, profile?.company_currency || c.currency)}</Td>
                         <Td>{formatClaimDate(c)}</Td>
                         <Td align="right">
-                          <Button variant="ghost"
-                                  onClick={() => { setSelected(open ? null : c); setComment(""); setAskingInfo(false) }}>
+                          <Button variant="ghost" onClick={() => toggleSelect(c)}>
                             {open ? "Close" : "Review Brief"}
                             <ChevronRight size={12} strokeWidth={2.2}
                                           style={{ transform: open ? "rotate(90deg)" : "none",
@@ -242,12 +276,77 @@ export default function ApprovalsPage({ isMobile = false }) {
                                 </span>
                               </div>
                               <div style={{ fontSize: 13, color: THEME.textPrimary, lineHeight: 1.5, fontWeight: 500 }}>
-                                {c.ai_approver_brief || `₹${Number(c.total_amount || 0).toLocaleString()} · Risk: ${band} (${risk}/100). Evaluated against compiled policy.`}
+                                {c.ai_approver_brief || `${profile?.company_currency || c.currency || ""} ${Number(c.total_amount || 0).toLocaleString()} · Risk: ${band} (${risk}/100). Evaluated against compiled policy.`}
                               </div>
                               {c.ai_summary && (
                                 <div style={{ fontSize: 12, color: THEME.textSecond, marginTop: 6 }}>
                                   <strong>Audit Note:</strong> {c.ai_summary}
                                 </div>
+                              )}
+                            </div>
+
+                            {/* Claim Line Items & Receipts so reviewer can verify legitimacy */}
+                            <div style={{
+                              background: THEME.surface, borderRadius: R.md, border: `1px solid ${THEME.border}`,
+                              padding: "14px 16px", marginBottom: S.md
+                            }}>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: THEME.textPrimary, marginBottom: 8 }}>
+                                Expense Items & Receipts
+                              </div>
+                              {loadingExpenses ? (
+                                <div style={{ fontSize: 12, color: THEME.textMuted }}>Loading items…</div>
+                              ) : !detailExpenses.length ? (
+                                <div style={{ fontSize: 12, color: THEME.textMuted }}>No itemized expenses loaded.</div>
+                              ) : (
+                                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                                  <thead>
+                                    <tr>
+                                      <Th>Category / Purpose</Th>
+                                      <Th>Merchant</Th>
+                                      <Th>Date</Th>
+                                      <Th align="right">Amount</Th>
+                                      <Th>Status</Th>
+                                      <Th align="right">Receipt</Th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {detailExpenses.map(exp => (
+                                      <tr key={exp.id}>
+                                        <Td>
+                                          <div style={{ fontWeight: 600, color: THEME.textPrimary }}>
+                                            {exp.category || exp.expense_type || "Expense"}
+                                          </div>
+                                          {exp.business_purpose && (
+                                            <div style={{ fontSize: 11, color: THEME.textMuted }}>{exp.business_purpose}</div>
+                                          )}
+                                        </Td>
+                                        <Td>{exp.vendor_name || "—"}</Td>
+                                        <Td>{exp.transaction_date || "—"}</Td>
+                                        <Td align="right" mono>
+                                          {money(exp.amount_base ?? exp.amount, profile?.company_currency || exp.currency || c.currency)}
+                                        </Td>
+                                        <Td><StatusBadge status={exp.status || "Pending"} /></Td>
+                                        <Td align="right">
+                                          {exp.receipt_url || exp.image_url ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => openReceipt(exp.id)}
+                                              style={{
+                                                background: "none", border: "none", padding: 0, cursor: "pointer",
+                                                color: THEME.blue, fontSize: 12, fontWeight: 600,
+                                                display: "inline-flex", alignItems: "center", gap: 4, textDecoration: "underline"
+                                              }}
+                                            >
+                                              <Receipt size={12} /> View Receipt
+                                            </button>
+                                          ) : (
+                                            <span style={{ fontSize: 11, color: THEME.textMuted }}>No receipt</span>
+                                          )}
+                                        </Td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
                               )}
                             </div>
 

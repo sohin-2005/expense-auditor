@@ -1011,17 +1011,9 @@ export default function AuthPage() {
             </div>
 
             <div style={{ textAlign: "center", maxWidth: 780, margin: "0 auto 52px" }}>
-              <span style={{
-                display: "inline-flex", alignItems: "center", gap: 6,
-                fontSize: 11.5, fontWeight: 750, color: "#496b12",
-                letterSpacing: "0.08em", textTransform: "uppercase",
-                background: "rgba(198, 227, 133, 0.28)", padding: "5px 12px", borderRadius: 999,
-              }}>
-                <UserCheck size={13} /> For Employees & Travelers
-              </span>
               <h1 style={{
                 fontSize: isMobile ? 34 : 52, fontWeight: 850, lineHeight: 1.14,
-                letterSpacing: "-0.025em", color: "#1F0E06", margin: "18px 0 16px",
+                letterSpacing: "-0.025em", color: "#1F0E06", margin: "0 0 16px",
               }}>
                 Expense claims that file themselves — get reimbursed faster.
               </h1>

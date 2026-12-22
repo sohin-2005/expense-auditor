@@ -85,6 +85,7 @@ export const ROLE_STYLE = {
   employee: { label: "Employee",  color: THEME.textSecond, bg: THEME.surfaceAlt },
   manager:  { label: "Manager",   color: THEME.blue,       bg: THEME.blueDim },
   finance:  { label: "Finance",   color: THEME.accent,     bg: THEME.accentDim },
+  cfo:      { label: "CFO / Executive", color: "#6d28d9", bg: "rgba(124, 58, 237, 0.12)" },
   admin:    { label: "Admin",     color: THEME.creole,     bg: THEME.creoleDim },
 }
 

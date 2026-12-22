@@ -92,13 +92,13 @@ def admin_overview(principal: Principal = Depends(require_admin)):
         label = str(c.get("status") or "Draft")
         claims_by_status[label] = claims_by_status.get(label, 0) + 1
 
-    pending = [c for c in claims if c.get("status") == "Pending Approval"]
+    pending = [c for c in claims if c.get("status") in ("Pending Approval", "PendingManager", "PendingFinance")]
     # Submitted but still undecided a week later. This is the number an
     # administrator can act on -- by finding out why nobody is approving.
     stalled = [c for c in pending
                if str(c.get("submitted_at") or c.get("created_at") or "") < stale_before]
 
-    approved = [c for c in claims if c.get("status") == "Approved"]
+    approved = [c for c in claims if c.get("status") in ("Approved", "AutoApproved", "PartiallyApproved")]
     paid = [c for c in approved
             if str(c.get("reimbursement_status") or "") == "Paid"]
     unpaid = [c for c in approved

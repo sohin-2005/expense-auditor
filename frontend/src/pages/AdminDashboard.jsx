@@ -4,7 +4,7 @@ import { RefreshCw, ArrowRight, UserCog, ScrollText } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
 import {
-  Card, PageHeader, Stat, StatRow, Button, EmptyState, RoleBadge, Notice,
+  Card, PageHeader, Stat, StatRow, Button, EmptyState, RoleBadge,
 } from "../components/ui"
 
 // Executive first-page analytics for Company Administrators: employee counts,
@@ -69,16 +69,6 @@ export default function AdminDashboard({ profile, setPage, isMobile = false }) {
           </>
         }
       />
-
-      {error && <Notice tone="bad">{error}</Notice>}
-
-      {!loading && p?.approvers === 0 && (
-        <Notice tone="bad">
-          <strong>Nobody is assigned to approve claims yet.</strong> Assign a Manager or
-          Finance officer in{" "}
-          <Link onClick={() => setPage?.("people")}>People</Link> so submitted claims can be reviewed.
-        </Notice>
-      )}
 
       {/* ── Core Company Analytics KPIs ── */}
       <StatRow>

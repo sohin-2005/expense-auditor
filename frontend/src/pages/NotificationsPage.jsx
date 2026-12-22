@@ -8,7 +8,7 @@ import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
 import { getClaimDisplayName, normalizeStatus } from "../lib/format"
 import {
-  Card, PageHeader, Button, EmptyState, Notice, StatusBadge,
+  Card, PageHeader, Button, EmptyState, StatusBadge,
 } from "../components/ui"
 
 // An activity feed, not a notification store. There is no notifications table
@@ -135,23 +135,6 @@ export default function NotificationsPage({ setPage, setCurrent, isMobile = fals
           </Button>
         }
       />
-
-      {error && <Notice tone="warn">{error}</Notice>}
-
-      {changed.length > 0 && (
-        <Notice tone="info">
-          <strong>{changed.length}</strong>{" "}
-          {changed.length === 1 ? "item changed" : "items changed"} since you last checked.
-        </Notice>
-      )}
-
-      {needsYou.length > 0 && (
-        <Notice tone="warn">
-          <strong>{needsYou.length}</strong>{" "}
-          {needsYou.length === 1 ? "item needs" : "items need"} something from you —
-          a draft to submit, or a flagged item to correct.
-        </Notice>
-      )}
 
       <Card title="Recent activity" pad={false}
             action={lastChecked && (

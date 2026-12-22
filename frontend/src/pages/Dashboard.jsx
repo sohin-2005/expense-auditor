@@ -1,16 +1,18 @@
 import { useState, useEffect } from "react"
 import axios from "axios"
 import {
-  ScanLine, Car, ClipboardList, Receipt, AlertTriangle, ArrowRight,
+  Plus, Car, ClipboardList, Receipt, AlertTriangle, ArrowRight,
   Clock, CheckCircle2, Wallet, ChevronRight,
 } from "lucide-react"
 import { API, API_TIMEOUT_MS, getToken } from "../lib/api"
 import { THEME, S, R, T, money } from "../theme/tokens"
-import { formatClaimDate, getClaimDisplayName, getISTGreeting, normalizeStatus } from "../lib/format"
+import { toast } from "../lib/toast"
+import { formatClaimDate, getClaimDisplayName, isClaimApprovedStatus, normalizeStatus } from "../lib/format"
 import {
-  Card, PageHeader, Stat, StatRow, Button, TableWrap, Th, Td,
-  EmptyState, StatusBadge, Notice,
+  Card, PageHeader, Button, TableWrap, Th, Td,
+  EmptyState, StatusBadge,
 } from "../components/ui"
+import CreateClaimModal from "./CreateClaimModal"
 
 // Laid out the way an expense tool is actually used: the first question is
 // "is anything blocking me", the second is "when do I get paid", and only
@@ -23,6 +25,7 @@ export default function Dashboard({ profile, setPage, setCurrent, isMobile = fal
   const [analytics, setAnalytics] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
+  const [creatingClaim, setCreatingClaim] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -54,13 +57,13 @@ export default function Dashboard({ profile, setPage, setCurrent, isMobile = fal
     return () => { cancelled = true }
   }, [])
 
-  const base = analytics?.base_currency || ""
+  const base = profile?.company_currency || analytics?.base_currency || ""
   const by = (s) => claims.filter(c => normalizeStatus(c.status) === s)
 
   const drafts = by("Draft")
   const flagged = by("Flagged")
   const rejected = by("Rejected")
-  const approved = by("Approved")
+  const approved = claims.filter(c => isClaimApprovedStatus(c.status))
 
   // Money the company owes you: approved, not yet marked paid. This is the
   // number people actually open an expense tool to see, and nothing in the
@@ -99,81 +102,49 @@ export default function Dashboard({ profile, setPage, setCurrent, isMobile = fal
     <div style={{ padding: isMobile ? `${S.lg}px ${S.md}px` : `${S.xl}px ${S.xl}px`,
                   maxWidth: 1120, margin: "0 auto" }}>
       <PageHeader
-        title={`${getISTGreeting()}, ${profile?.full_name?.split(" ")[0] || "there"}`}
-        subtitle="Everything waiting on you, and where your money is."
+        title="Dashboard"
+        subtitle="Your expenses, claims, and reimbursements."
         actions={
           <>
-            <Button variant="primary" onClick={() => setPage?.("submitExpense")}>
-              <ScanLine size={14} strokeWidth={2} /> Scan receipt
+            <Button variant="primary" onClick={() => setCreatingClaim(true)}>
+              <Plus size={14} strokeWidth={2.1} /> New claim
             </Button>
             <Button onClick={() => setPage?.("mileage")}>
               <Car size={14} strokeWidth={1.9} /> Mileage
-            </Button>
-            <Button onClick={() => setPage?.("claims")}>
-              <ClipboardList size={14} strokeWidth={1.9} /> New claim
             </Button>
           </>
         }
       />
 
-      {error && <Notice tone="warn">{error}</Notice>}
-
       {/* ── needs you ── */}
-      {!loading && (
-        todo.length > 0 ? (
-          <Card title="Needs your attention" pad={false} style={{ marginBottom: S.lg }}>
-            {todo.map(({ key, tone, Icon, text, action, page }, i) => (
-              <button
-                key={key}
-                onClick={() => setPage?.(page)}
-                style={{
-                  width: "100%", display: "flex", alignItems: "center", gap: S.md,
-                  padding: `${S.md}px ${S.lg}px`, background: "transparent",
-                  border: "none", borderTop: i ? `1px solid ${THEME.border}` : "none",
-                  cursor: "pointer", textAlign: "left", fontFamily: "inherit",
-                  transition: "background .12s ease",
-                }}
-                onMouseEnter={e => e.currentTarget.style.background = THEME.surfaceAlt}
-                onMouseLeave={e => e.currentTarget.style.background = "transparent"}
-              >
-                <Icon size={16} strokeWidth={1.9}
-                      color={tone === "bad" ? THEME.red : tone === "warn" ? THEME.amber : THEME.blue}
-                      style={{ flexShrink: 0 }} />
-                <span style={{ ...T.body, color: THEME.textPrimary, flex: 1 }}>{text}</span>
-                <span style={{ ...T.small, color: THEME.accent, fontWeight: 650,
-                               display: "flex", alignItems: "center", gap: 3 }}>
-                  {action} <ArrowRight size={13} strokeWidth={2.2} />
-                </span>
-              </button>
-            ))}
-          </Card>
-        ) : (
-          <Notice tone="good">
-            Nothing is waiting on you. Every expense is filed and every claim is submitted.
-          </Notice>
-        )
+      {!loading && todo.length > 0 && (
+        <Card title="Needs your attention" pad={false} style={{ marginBottom: S.lg }}>
+          {todo.map(({ key, tone, Icon, text, action, page }, i) => (
+            <button
+              key={key}
+              onClick={() => setPage?.(page)}
+              style={{
+                width: "100%", display: "flex", alignItems: "center", gap: S.md,
+                padding: `${S.md}px ${S.lg}px`, background: "transparent",
+                border: "none", borderTop: i ? `1px solid ${THEME.border}` : "none",
+                cursor: "pointer", textAlign: "left", fontFamily: "inherit",
+                transition: "background .12s ease",
+              }}
+              onMouseEnter={e => e.currentTarget.style.background = THEME.surfaceAlt}
+              onMouseLeave={e => e.currentTarget.style.background = "transparent"}
+            >
+              <Icon size={16} strokeWidth={1.9}
+                    color={tone === "bad" ? THEME.red : tone === "warn" ? THEME.amber : THEME.blue}
+                    style={{ flexShrink: 0 }} />
+              <span style={{ ...T.body, color: THEME.textPrimary, flex: 1 }}>{text}</span>
+              <span style={{ ...T.small, color: THEME.accent, fontWeight: 650,
+                             display: "flex", alignItems: "center", gap: 3 }}>
+                {action} <ArrowRight size={13} strokeWidth={2.2} />
+              </span>
+            </button>
+          ))}
+        </Card>
       )}
-
-      {/* ── money ── */}
-      <StatRow>
-        <Stat label="Awaiting reimbursement"
-              value={loading ? "—" : money(owed, base)}
-              hint={`${approved.length - paidCount} approved claim${approved.length - paidCount === 1 ? "" : "s"} unpaid`}
-              tone={owed > 0 ? THEME.accent : undefined} />
-        <Stat label="In review"
-              value={loading ? "—" : by("Pending Approval").length + drafts.length}
-              hint="Submitted or still a draft"
-              onClick={() => setPage?.("claims")} />
-        <Stat label="Unfiled expenses" value={loading ? "—" : unfiled}
-              hint="Not on any claim"
-              tone={unfiled > 0 ? THEME.blue : undefined}
-              onClick={() => setPage?.("expenses")} />
-        <Stat label="Compliance rate"
-              value={loading || !analytics ? "—" : `${analytics.compliance_rate}%`}
-              hint="Approved on first audit"
-              tone={analytics && analytics.compliance_rate < 70 ? THEME.amber : THEME.green}
-              onClick={() => setPage?.("analytics")} />
-      </StatRow>
 
       <div style={{ display: "grid", gap: S.lg,
                     gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.6fr) minmax(0, 1fr)" }}>
@@ -208,7 +179,7 @@ export default function Dashboard({ profile, setPage, setCurrent, isMobile = fal
                           {getClaimDisplayName(c)}
                         </Td>
                         <Td><StatusBadge status={c.status} /></Td>
-                        <Td align="right" mono>{money(c.total_amount)}</Td>
+                        <Td align="right" mono>{money(c.total_amount, base || c.currency)}</Td>
                         <Td>{formatClaimDate(c)}</Td>
                         <Td align="right">
                           <ChevronRight size={14} strokeWidth={2} color={THEME.textMuted} />
@@ -242,17 +213,28 @@ export default function Dashboard({ profile, setPage, setCurrent, isMobile = fal
                      count={approved.filter(c => c.reimbursement_status === "Scheduled").length}
                      tone={THEME.amber} />
               <Track label="Paid" Icon={CheckCircle2} count={paidCount} tone={THEME.green} last />
-
-              <div style={{ ...T.small, color: THEME.textMuted, marginTop: S.md,
-                            lineHeight: 1.6, paddingTop: S.md,
-                            borderTop: `1px dashed ${THEME.border}` }}>
-                Payment status is set by your finance team once a claim is approved.
-                Approved does not mean paid.
-              </div>
             </>
           )}
         </Card>
       </div>
+
+      {creatingClaim && (
+        <CreateClaimModal
+          profile={profile}
+          isMobile={isMobile}
+          onClose={() => setCreatingClaim(false)}
+          onCreate={(claim) => {
+            setCreatingClaim(false)
+            toast.success("Claim created")
+            if (claim) {
+              setCurrent?.(claim)
+              setPage?.("claimDetail")
+            } else {
+              load()
+            }
+          }}
+        />
+      )}
     </div>
   )
 }
