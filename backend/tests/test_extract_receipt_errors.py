@@ -159,6 +159,51 @@ def test_uploaded_receipt_above_500_passes_receipt_mandatory_threshold(monkeypat
     resp = _run_extract(up)
 
     assert resp["success"] is True
-    assert resp["data"]["status"] == "Approved"
+    assert resp["data"]["status"] == "Draft"
+    assert resp["data"]["audit"]["is_compliant"] is True
     rule_results = {r["rule_id"]: r for r in resp["data"]["audit"]["rule_results"]}
     assert rule_results["receipt-mandatory-threshold"]["passed"] is True
+
+
+def test_mileage_expense_starts_as_draft_not_approved(monkeypatch):
+    """Unfiled mileage is computed and ready to file, never pre-approved for payout."""
+    import asyncio
+    import deps
+
+    saved = {}
+
+    monkeypatch.setattr(
+        expense_routes.mileage,
+        "get_mileage_rate",
+        lambda company_id, unit: {"rate": 12.0, "currency": "INR", "effective_from": "2026-01-01"},
+    )
+    monkeypatch.setattr(expense_routes, "apply_fx", lambda exp: exp)
+
+    def _capture_insert(table, payload, what):
+        saved["payload"] = payload
+        return type("R", (), {"data": [payload]})()
+
+    monkeypatch.setattr(expense_routes, "insert_row", _capture_insert)
+
+    class _U:
+        id = "11111111-1111-1111-1111-111111111111"
+
+    principal = deps.Principal(_U(), {"id": _U.id, "role": "employee", "company_id": "taxor"})
+    out = asyncio.run(
+        expense_routes.add_mileage_expense(
+            distance=8.94,
+            unit="km",
+            transaction_date="2026-12-22",
+            business_purpose="Client visit",
+            from_location="Thevalakkara",
+            to_location="Karunagappally",
+            employee_name="Sohin",
+            claim_id="",
+            cost_center="",
+            project_code="",
+            principal=principal,
+        )
+    )
+    assert out["expense"]["status"] == "Draft"
+    assert saved["payload"]["status"] == "Draft"
+    assert "Ready to file" in saved["payload"]["reason"]

@@ -151,7 +151,14 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
       displayPayment: pick(exp.payment_type, "—"),
       displayPurpose: pick(exp.business_purpose, currentClaim.purpose, "—"),
       displayAmount: parseFloat(exp.amount || 0).toFixed(2),
-      auditReason: pick(exp.reason, normalizedStatus === "Approved" ? "Approved by deterministic rules engine." : "Potential policy exception flagged."),
+      auditReason: pick(
+        exp.reason,
+        normalizedStatus === "Approved"
+          ? "Passed deterministic rules check."
+          : normalizedStatus === "Draft"
+            ? "Ready to submit for approval."
+            : "Potential policy exception flagged."
+      ),
       policyNote: pick(exp.policy_snippet, "Evaluated against compiled policy."),
       hasReceipt,
     }
@@ -464,7 +471,14 @@ function ClaimDetail({ claim, setPage, profile, isMobile = false }) {
                     {exp.currency || claimCurrency} {exp.displayAmount}
                   </td>
                   <td style={{ padding: "12px 14px" }}>
-                    <StatusBadge status={exp.normalizedStatus} />
+                    <StatusBadge
+                      status={exp.normalizedStatus}
+                      label={
+                        isDraft && ["Draft", "Approved"].includes(exp.normalizedStatus)
+                          ? "Ready to file"
+                          : undefined
+                      }
+                    />
                   </td>
                   <td style={{ padding: "12px 14px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>

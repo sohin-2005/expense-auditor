@@ -40,3 +40,8 @@ backend/uploads/*
 
 # ── Agent scratch state (subagent ledgers, briefs, reports) ────────────────
 .superpowers/
+
+# ── AWS Amplify Gen 3 ──────────────────────────────────────────────────────
+.amplify/
+amplify.local.json
+.secrets/

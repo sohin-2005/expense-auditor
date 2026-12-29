@@ -7,9 +7,9 @@ import { THEME, S, R, T, SHADOW, roleStyle, primaryBtnStyle } from "../theme/tok
 // Shared presentational primitives. StatusBadge is the only place a
 // verdict's colour is decided.
 
-export const StatusBadge = ({ status }) => {
+export const StatusBadge = ({ status, label }) => {
   const normalized = normalizeStatus(status)
-  const s = STATUS_STYLES[normalized] || STATUS_STYLES.Draft
+  const s = STATUS_STYLES[label] || STATUS_STYLES[normalized] || STATUS_STYLES.Draft
   return (
     <span style={{
       display: "inline-flex", alignItems: "center", gap: 5,
@@ -17,7 +17,7 @@ export const StatusBadge = ({ status }) => {
       padding: "3px 10px", borderRadius: 999, fontSize: 12, fontWeight: 600
     }}>
       <span style={{ width: 6, height: 6, borderRadius: "50%", background: s.dot, display: "inline-block" }} />
-      {normalized}
+      {label || normalized}
     </span>
   )
 }

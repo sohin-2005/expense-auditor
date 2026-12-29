@@ -160,7 +160,16 @@ export default function AvailableExpensesPage({ profile, setPage, setCurrent, is
                             </div>
                           )}
                         </Td>
-                        <Td><StatusBadge status={e.status} /></Td>
+                        <Td>
+                          <StatusBadge
+                            status={e.status}
+                            label={
+                              ["Draft", "Approved"].includes(normalizeStatus(e.status))
+                                ? "Ready to file"
+                                : undefined
+                            }
+                          />
+                        </Td>
                         <Td>
                           {e.receipt_url ? (
                             <span style={{ ...T.small, color: THEME.green }}>Attached</span>

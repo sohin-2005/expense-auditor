@@ -28,6 +28,7 @@ export const canDeleteClaim = (claim) => {
 // keeps the vivid hue, since a 6px dot is decoration and reads better saturated.
 export const STATUS_STYLES = {
   Draft: { bg: "rgba(107,114,128,0.14)", text: "#4b5563", dot: "#6b7280" },
+  "Ready to file": { bg: "rgba(29,78,216,0.10)", text: "#1d4ed8", dot: "#1d4ed8" },
   "Pending Approval": { bg: "rgba(245,158,11,0.16)", text: "#b45309", dot: "#f59e0b" },
   PendingManager: { bg: "rgba(245,158,11,0.16)", text: "#b45309", dot: "#f59e0b" },
   PendingFinance: { bg: "rgba(245,158,11,0.16)", text: "#b45309", dot: "#f59e0b" },

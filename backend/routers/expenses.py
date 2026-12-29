@@ -247,12 +247,15 @@ Rules:
         explainability["line_items"] = line_items
 
         # 6. Save Expense Record
+        # Compliant unfiled/draft expenses stay in "Draft" (ready to file) so
+        # the UI never implies reimbursement is already approved before a claim
+        # is submitted and approved. Violations and duplicates stay "Flagged".
         all_violations = rule_result.hard_stops + rule_result.violations
-        status = "Approved" if rule_result.is_compliant and not is_dup else "Flagged"
+        status = "Draft" if rule_result.is_compliant and not is_dup else "Flagged"
         reason = (
             f"Policy violation: {all_violations[0].message}"
             if all_violations
-            else (f"Duplicate receipt ({dup_type})" if is_dup else "Within policy limits.")
+            else (f"Duplicate receipt ({dup_type})" if is_dup else "Within policy limits — ready to file in a claim.")
         )
 
         expense = {
@@ -414,6 +417,15 @@ async def add_expense(
             "risk_level": "Medium",
         }
 
+    checked_status = resolve_expense_status(
+        audit.get("status"),
+        reason=audit.get("reason"),
+        amount=amount,
+        allowed_limit=audit.get("allowed_limit"),
+        detected_amount=audit.get("detected_amount"),
+        over_limit_by=audit.get("over_limit_by"),
+    )
+
     expense = {
         "id": str(uuid.uuid4()),
         "employee_id": str(user.id),
@@ -424,14 +436,8 @@ async def add_expense(
         "amount": amount,
         "currency": currency,
         "business_purpose": business_purpose or None,
-        "status": resolve_expense_status(
-            audit.get("status"),
-            reason=audit.get("reason"),
-            amount=amount,
-            allowed_limit=audit.get("allowed_limit"),
-            detected_amount=audit.get("detected_amount"),
-            over_limit_by=audit.get("over_limit_by"),
-        ),
+        # Compliant expenses stay "Draft" until submitted & approved in a claim.
+        "status": "Draft" if checked_status == "Approved" else checked_status,
         "risk_level": audit.get("risk_level", "Medium"),
         "reason": compose_reason(audit, amount, currency, expense_type),
         "policy_snippet": audit.get("policy_snippet"),
@@ -769,14 +775,14 @@ async def add_mileage_expense(
         "mileage_rate": computed["mileage_rate"],
         "cost_center": cost_center or None,
         "project_code": project_code or None,
-        # A computed amount is not a policy judgement. It is Approved because
-        # the arithmetic is the rule; a policy cap on total mileage is a
-        # separate question finance answers at claim level.
-        "status": "Approved",
+        # A computed mileage amount is ready to file, not approved for payout
+        # yet — reimbursement approval happens only at the claim level.
+        "status": "Draft",
         "risk_level": "Low",
         "reason": (f"Mileage: {computed['distance']:g}{unit} at "
                    f"{computed['currency']} {computed['mileage_rate']}/{unit} "
-                   f"= {computed['currency']} {computed['amount']:.2f}."),
+                   f"= {computed['currency']} {computed['amount']:.2f}. "
+                   "Ready to file in a claim."),
         "policy_snippet": f"Company mileage rate, effective {rate_row.get('effective_from')}.",
         "receipt_missing": False,
         "claim_id": claim_id or None,

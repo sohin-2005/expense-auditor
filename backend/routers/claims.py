@@ -657,7 +657,10 @@ def delete_claim(claim_id: str, principal: Principal = Depends(require_submitter
             detail="Approved or paid claims form part of the immutable financial audit trail and cannot be deleted.",
         )
 
-    # Detach any attached expenses so they return to unfiled
+    # Detach any attached expenses so they return to unfiled. Reset previously
+    # "Approved" line statuses back to "Draft" so unfiled expenses never look
+    # approved for payout; keep "Flagged"/"Rejected" warnings intact.
+    db().table("expenses").update({"status": "Draft"}).eq("claim_id", claim_id).eq("status", "Approved").execute()
     db().table("expenses").update({"claim_id": None}).eq("claim_id", claim_id).execute()
 
     # Delete the claim record (approval_steps & claim_events cascade)

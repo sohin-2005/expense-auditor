@@ -175,8 +175,7 @@ def test_delete_draft_claim(monkeypatch):
     res = claim_routes.delete_claim(claim_id="c1", principal=principal)
     assert res["success"] is True
     assert len(deleted) == 1
-    assert len(detached) == 1
-    assert detached[0] == {"claim_id": None}
+    assert detached == [{"status": "Draft"}, {"claim_id": None}]
 
 
 def test_cannot_delete_submitted_or_approved_claim(monkeypatch):
@@ -235,7 +234,7 @@ def test_delete_applied_non_approved_claims(monkeypatch, claim_row):
     res = claim_routes.delete_claim(claim_id="c1", principal=principal)
     assert res["success"] is True
     assert len(deleted) == 1
-    assert detached == [{"claim_id": None}]
+    assert detached == [{"status": "Draft"}, {"claim_id": None}]
 
 
 def test_delete_and_detach_expense_handle_uuid_employee_id(monkeypatch):

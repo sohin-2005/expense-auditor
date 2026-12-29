@@ -98,7 +98,7 @@ export default function MileagePage({ profile, capabilities = {}, setPage }) {
         headers: { Authorization: `Bearer ${token}` }, timeout: API_TIMEOUT_MS,
       })
       setSaved(r.data)
-      toast.success("Mileage journey saved")
+      toast.success("Mileage saved to Unfiled Expenses — file it into a claim to submit.")
       setForm(f => ({ ...f, distance: "", from_location: "", to_location: "", business_purpose: "" }))
     } catch (e) {
       toast.error(e.response?.data?.detail || "Could not save that journey.")
@@ -289,7 +289,7 @@ export default function MileagePage({ profile, capabilities = {}, setPage }) {
                 disabled={saving || !rate?.available}
                 style={{ width: "100%", justifyContent: "center", padding: "11px 16px" }}>
           <Car size={15} strokeWidth={1.9} />
-          {saving ? "Saving…" : "Add mileage claim"}
+          {saving ? "Saving…" : "Save mileage expense"}
         </Button>
       </Card>
     </div>

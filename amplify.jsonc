@@ -1,0 +1,9 @@
+{
+  "name": "expense-auditor",
+  "deploy": {
+    "install": "cd frontend && npm ci --no-audit --no-fund",
+    "build": "cd frontend && npm run build",
+    "output_directory": "frontend/dist"
+  },
+  "spa_fallback": "/index.html"
+}
